@@ -2,7 +2,7 @@
 # Bundle Timp as a self-contained macOS app — produces dist/macos-arm64/Timp.app
 # (build/ keeps the intermediates; dist/ mirrors the Windows installer layout).
 #   - builds the binary (build-macos.sh)
-#   - renders the procedural icon into a full .icns (16 → 1024 px)
+#   - packs the approved PNG frames into a full .icns (16 → 1024 px)
 #   - writes Info.plist with audio-type associations (Finder "Open With"
 #     delivery is handled in-app via the Apple Event → single-instance route)
 #   - copies the Homebrew dylib closure into Contents/Frameworks and rewrites
@@ -21,14 +21,12 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$FW"
 cp build/timp "$APP/Contents/MacOS/timp"
 
-# ---- icon: procedural renderer → PAM → PNG (ffmpeg) → icns (iconutil) ----
+# ---- icon: approved PNG frames → icns (iconutil) ----
 echo 'building icns'
-cc -O2 -Isrc tools/makeicns_frames.c -o build/makeicns_frames -lm
 ICONSET=build/timp.iconset
 rm -rf "$ICONSET"; mkdir -p "$ICONSET"
 render() {  # $1 = px, $2 = iconset file name
-    build/makeicns_frames "$1" "$ICONSET/tmp.pam"
-    ffmpeg -y -loglevel error -i "$ICONSET/tmp.pam" "$ICONSET/$2"
+    cp "assets/icon-$1.png" "$ICONSET/$2"
 }
 render 16   icon_16x16.png
 render 32   icon_16x16@2x.png
@@ -40,7 +38,6 @@ render 256  icon_256x256.png
 render 512  icon_256x256@2x.png
 render 512  icon_512x512.png
 render 1024 icon_512x512@2x.png
-rm -f "$ICONSET/tmp.pam"
 iconutil -c icns -o "$APP/Contents/Resources/timp.icns" "$ICONSET"
 
 # ---- Info.plist ----

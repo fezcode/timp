@@ -53,7 +53,7 @@ Finder "Open With" support.
 - **Sleep timer** — Off / 15 / 30 / 45 / 60 minutes with a live countdown; the
   last ten seconds fade out and it pauses (the volume setting is untouched)
 - **System integration** — system-wide media keys, always-on-top, and a
-  procedurally-drawn app/taskbar icon
+  transparent raster app/taskbar icon
 - **Hisashi menubar** (Windows) — with [Hisashi](https://github.com/fezcode/hisashi) running,
   Timp gets a macOS-style File / Playback / Audio / View / Help menu in the bar with live
   checkmarks — every key and button action, plus the playlist library and visualizer
@@ -118,7 +118,7 @@ The build tooling is a handful of small scripts:
 | `build.ps1` | Compiles `src/*.c` and links the standalone `build\timp.exe`. |
 | `installer.ps1` | Packages `timp.exe` into a Windows `Setup.exe` via [Forge](../Forge) + `forge.toml` (installs to Program Files with shortcuts). Optional — needs the Forge toolchain. |
 | `build-macos.sh` | Compiles + links `build/timp` (clang, Homebrew raylib, the `*_mac.m` Cocoa backends). |
-| `bundle-macos.sh` | Assembles the self-contained `dist/macos-arm64/Timp.app` — `.icns` from the procedural icon, Finder file associations, bundled dylibs, ad-hoc codesign. |
+| `bundle-macos.sh` | Assembles the self-contained `dist/macos-arm64/Timp.app` — `.icns` from the approved PNG frames, Finder file associations, bundled dylibs, ad-hoc codesign. |
 
 ## Usage
 
@@ -195,7 +195,7 @@ src/
   eq.c / fft.c   10-band EQ, presets + spectrum FFT
   playlist.c     queue / index + fixed-order shuffle
   playlistio.c   save / load / list .m3u8 playlists
-  icon.h         procedural app icon (window icon + .ico + installer)
+  icon.h         embedded raster app icon (window icon + .ico + installer)
   vendor_ma.c    miniaudio implementation unit
 vendor/          miniaudio.h, stb_image.h (fetched)
 assets/timp.ico  embedded Windows executable icon
@@ -214,7 +214,5 @@ All code written for this project is released into the public domain.
 
 ## Application icon
 
-The editable icon design lives in `tools/make-icon.py`. Run
-`python tools/make-icon.py` with Python, Pillow and a C compiler (`gcc`, or set
-`CC`) to regenerate the SVG, PNG and multi-resolution Windows ICO assets.
-The same generated C renderer supplies the runtime window icon, with no external image dependency.
+The approved transparent artwork is `assets/icon-master.png`. Run `python tools/make-icon.py` with Python and Pillow to regenerate the PNG sizes, Windows ICO and raster-backed SVG wrapper. Generated assets are committed; normal builds do not require Python.
+`src/icon.h` embeds matching raster frames for the runtime window icon.
