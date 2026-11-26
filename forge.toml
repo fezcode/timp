@@ -9,7 +9,7 @@ publisher = "Şamil Bülbül (Fezcode)"
 comments  = "Native, album-art music player"
 
 [ui]
-theme        = "console"
+theme        = "glass"
 window_title = "Timp Setup"
 
 [install]
