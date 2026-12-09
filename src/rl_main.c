@@ -34,7 +34,7 @@
 #define TBH  40         // top bar height
 #define ARTS (WW - 2 * PAD)
 #define DRAWER_W 320           // playlist drawer width (logical px); window grows by this
-#define TIMP_VERSION "0.14.0"  // keep in sync with forge.toml
+#define TIMP_VERSION "0.14.1"  // keep in sync with forge.toml
 
 // ---------- palette ----------
 static const Color BG0 = { 40, 44, 52, 255 };
@@ -1524,15 +1524,22 @@ int main(int argc, char **argv) {
             if (g_has_cover) gx_rrect_tex(g_cover, (Rectangle){ 0, 0, (float)g_cover.width, (float)g_cover.height }, artR, CARD_R, WHITE);
             else {   // nothing loaded: a quiet placeholder instead of a blank slab
                 gx_rrect(artR, CARD_R, CARDBG);
-                float nx = artR.x + artR.width / 2, ny = artR.y + artR.height / 2 - 14;
-                Color nc = alpha(MUT, 120);
-                gx_circle(nx - 12, ny + 26, 13, nc);
-                gx_rrect((Rectangle){ nx - 3, ny - 34, 5, 62 }, 2, nc);
-                gx_line_round((Vector2){ nx, ny - 32 }, (Vector2){ nx + 24, ny - 22 }, 6, nc);
+                float nx = artR.x + artR.width / 2, ny = artR.y + artR.height / 2 - 22;
+                // A beamed pair of notes in one opaque tone (translucent parts would
+                // darken wherever they overlap), set in a soft disc.
+                Color nc = clerp(CARDBG, MUT, 0.62f);
+                gx_circle(nx, ny, 58, clerp(CARDBG, TRK, 0.55f));
+                gx_arc(nx, ny, 57, 58, 0, 360, (Color){ 255, 255, 255, 14 });
+                Vector2 hl = { nx - 16, ny + 19 }, hr = { nx + 18, ny + 12 };      // note heads
+                Vector2 tl = { hl.x + 7, ny - 23 }, tr2 = { hr.x + 7, ny - 30 };   // stem tops
+                gx_circle(hl.x, hl.y, 9, nc); gx_circle(hr.x, hr.y, 9, nc);
+                gx_line_round((Vector2){ tl.x, hl.y }, tl, 4, nc);
+                gx_line_round((Vector2){ tr2.x, hr.y }, tr2, 4, nc);
+                gx_line_round((Vector2){ tl.x, tl.y + 2 }, (Vector2){ tr2.x, tr2.y + 2 }, 8, nc);   // beam
                 const char *h1 = "Drop music here", *h2 = "or press O to open files";
                 Vector2 w1 = gx_measure(fMeta, h1, 16, 0.3f), w2 = gx_measure(fSmall, h2, 13, 0.3f);
-                gx_text(fMeta, h1, (Vector2){ nx - w1.x / 2, ny + 64 }, 16, 0.3f, alpha(TXT, 200));
-                gx_text(fSmall, h2, (Vector2){ nx - w2.x / 2, ny + 88 }, 13, 0.3f, alpha(MUT, 170));
+                gx_text(fMeta, h1, (Vector2){ nx - w1.x / 2, ny + 80 }, 16, 0.3f, alpha(TXT, 200));
+                gx_text(fSmall, h2, (Vector2){ nx - w2.x / 2, ny + 104 }, 13, 0.3f, alpha(MUT, 170));
             }
             gx_rrect_line(artR, CARD_R, 1.0f, alpha((Color){ 255, 255, 255, 255 }, (unsigned char)(16 + 40 * g_hv[HV_ART])));
         } else {
