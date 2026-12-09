@@ -17,6 +17,8 @@
 #include "singleinst.h"
 #include "menubar.h"
 #include "icon.h"
+#define GX_IMPLEMENTATION
+#include "gx.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -26,27 +28,32 @@
 
 #define WW   440
 #define WH   716
-#define SS   2          // supersample factor
+#define COVER_SS 2       // cover texture is kept at 2x so it stays sharp on HiDPI
+#define CARD_R 16.0f     // corner radius shared by the art square, panels and the drawer card
 #define PAD  20
 #define TBH  40         // top bar height
 #define ARTS (WW - 2 * PAD)
 #define DRAWER_W 320           // playlist drawer width (logical px); window grows by this
-#define WMAXW (WW + DRAWER_W)  // render target width covers player + drawer
-#define TIMP_VERSION "0.13.1"  // keep in sync with forge.toml
+#define TIMP_VERSION "0.14.0"  // keep in sync with forge.toml
 
 // ---------- palette ----------
-static const Color BG0 = { 24, 21, 17, 255 };
-static const Color BG1 = { 12, 11,  8, 255 };
-static const Color TXT = { 236, 227, 207, 255 };
-static const Color MUT = { 150, 139, 114, 255 };
-static const Color TRK = { 44, 39, 30, 255 };
-static const Color CARDBG = { 20, 18, 14, 255 };   // panel/card interior
+static const Color BG0 = { 40, 44, 52, 255 };
+static const Color BG1 = { 29, 32, 39, 255 };
+static const Color TXT = { 236, 239, 244, 255 };
+static const Color MUT = { 150, 159, 173, 255 };
+static const Color TRK = { 66, 72, 84, 255 };
+static const Color CARDBG = { 27, 30, 36, 255 };   // panel/card interior
+static const Color FIELD  = { 20, 22, 27, 255 };   // text-field interior
+static const Color MENUBG = { 48, 53, 63, 255 };   // context menu
+static const Color VIZBG  = { 24, 27, 33, 255 };   // visualizer backdrop
+static const Color PEAK   = { 240, 244, 250, 255 };
+#define ACCENT_DEFAULT ((Color){ 122, 178, 255, 255 })
 
 // ---------- state ----------
 static Audio    *g_audio = NULL;
 static Texture2D g_cover;
 static bool      g_has_cover = false;
-static Color     g_accent = { 201, 164, 90, 255 };
+static Color     g_accent = { 122, 178, 255, 255 };
 static char      g_title[256] = "Drop a track to begin";
 static char      g_meta[256]  = "";   // sized to match Tags.artist (avoids snprintf truncation)
 static char      g_album[256] = "";   // published to the OS now-playing session only
@@ -93,12 +100,12 @@ static bool      g_search_focus = false;
 static int      *g_filt = NULL;         // visible row → playlist index (tab 0) / queue pos (tab 2)
 static int       g_filt_cap = 0;
 static float     g_bars[64], g_peaks[64];
-static const int NBARS = 48;
+static const int NBARS = 50;           // 50 bars: an 8px pitch across the 400px player, no uneven gaps
 static bool      g_aot = false;           // always on top (persisted)
 static bool      g_quit = false;          // the Hisashi menu's Quit; leaves the main loop like the × button
 static bool      g_hisashi_menubar = true;  // publish the menus to Hisashi's menubar (persisted)
 static char      g_data_dir[600];         // %APPDATA%\fezcode\Timp (config + Playlists)
-static Font fTitle, fMeta, fSmall, fEye;
+enum { fTitle = GX_SEMIBOLD, fMeta = GX_REGULAR, fSmall = GX_REGULAR, fEye = GX_REGULAR };
 
 // hover animation values
 enum { HV_OPEN, HV_QUEUE, HV_EQ, HV_SET, HV_LYR, HV_MIN, HV_CLOSE, HV_PLAY, HV_PREV, HV_NEXT, HV_SHUF, HV_REP, HV_ART, HV_N };
@@ -128,42 +135,57 @@ static Color clerp(Color a, Color b, float t) {
 }
 static Color alpha(Color c, unsigned char a) { c.a = a; return c; }
 
-// raylib 5.5's DrawRectangleRoundedLines rounds its corners at a different radius
-// than DrawRectangleRounded, so a fill never quite meets its border (the corners
-// gap). DrawRectangleRoundedLinesEx matches the fill — route every rounded border
-// through it so fills sit flush inside their outlines.
-static void DrawRoundedBorder(Rectangle r, float roundness, int segments, Color c) {
-    DrawRectangleRoundedLinesEx(r, roundness, segments, 1.0f, c);
+// Rounded rect by raylib-style roundness (0..1 of the shorter side).
+static void rr(Rectangle r, float roundness, Color c) {
+    gx_rrect(r, roundness * fminf(r.width, r.height) * 0.5f, c);
 }
-// A smooth filled rounded rect (high segment count so corners aren't faceted).
-static void rrFill(Rectangle r, float rn, Color c) { DrawRectangleRounded(r, rn, 32, c); }
-// Filled rounded rect with a crisp, even border that always matches the fill:
-// two concentric fills, because raylib 5.5's rounded-line funcs give corners that
-// don't line up with DrawRectangleRounded. `fill` is the interior, `border` the ~1.2px ring.
+// Filled rounded rect with a 1px border drawn by the same shape, so the two can
+// never disagree at the corners. A translucent fill sits on an opaque card base.
 static void rrBox(Rectangle r, float rn, Color fill, Color border) {
-    float t = 1.2f;
-    Rectangle in = { r.x + t, r.y + t, r.width - 2 * t, r.height - 2 * t };
-    DrawRectangleRounded(r, rn, 32, border);
-    DrawRectangleRounded(in, rn, 32, CARDBG);   // opaque base so a translucent fill doesn't let the border bleed through
-    DrawRectangleRounded(in, rn, 32, fill);
+    float rad = rn * fminf(r.width, r.height) * 0.5f;
+    if (fill.a < 255) gx_rrect(r, rad, CARDBG);
+    gx_rrect_box(r, rad, fill, 1.0f, border);
 }
-
-static void round_corners(Image *img, int rad) {
-    int w = img->width, h = img->height;
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) {
-            int inX = (x < rad) || (x >= w - rad), inY = (y < rad) || (y >= h - rad);
-            if (!(inX && inY)) continue;
-            int cx = (x < rad) ? rad : (w - 1 - rad), cy = (y < rad) ? rad : (h - 1 - rad);
-            float dx = (float)(x - cx), dy = (float)(y - cy);
-            if (dx * dx + dy * dy > (float)rad * rad) ImageDrawPixel(img, x, y, BLANK);
-        }
+// The big panels (art square overlays, drawer card).
+static void card(Rectangle r) { gx_rrect_box(r, CARD_R, CARDBG, 1.0f, (Color){ 255, 255, 255, 18 }); }
+static void soft_shadow(Rectangle r, float radius, float blur, int a) {
+    gx_shadow(r, radius, blur, 0, 4, (Color){ 0, 0, 0, (unsigned char)a });
 }
-static void soft_shadow(Rectangle r, float round, int spread, int a) {
-    for (int i = spread; i >= 1; i--) {
-        int aa = a * (spread - i + 1) / (spread * 3);
-        DrawRectangleRounded((Rectangle){ r.x - i, r.y + 3, r.width + 2 * i, r.height + i }, round, 12, (Color){ 0, 0, 0, (unsigned char)aa });
-    }
+// Text centred in a box, both ways (Segoe's caps sit a touch above the em centre).
+static void text_center(int f, const char *t, Rectangle box, float size, float sp, Color c) {
+    Vector2 m = gx_measure(f, t, size, sp);
+    gx_text(f, t, (Vector2){ box.x + (box.width - m.x) / 2, box.y + (box.height - size) / 2 - size * 0.06f }, size, sp, c);
+}
+// An "x" from two round-capped strokes, centred on (cx,cy).
+static void ic_cross(float cx, float cy, float k, float th, Color c) {
+    gx_line_round((Vector2){ cx - k, cy - k }, (Vector2){ cx + k, cy + k }, th, c);
+    gx_line_round((Vector2){ cx + k, cy - k }, (Vector2){ cx - k, cy + k }, th, c);
+}
+// iOS-style switch: the knob is inset evenly, so it is concentric with the track's ends.
+static void draw_toggle(float x, float y, bool on, Color accent) {
+    gx_rrect((Rectangle){ x, y, 40, 22 }, 11, on ? accent : TRK);
+    gx_circle(on ? x + 40 - 11 : x + 11, y + 11, 8, on ? BG1 : alpha(TXT, 215));
+}
+// A value pill, right-aligned at `right` and as wide as its text needs.
+static void draw_pill(float right, float y, const char *t, bool on, Color accent) {
+    float w = gx_measure(GX_REGULAR, t, 13, 0.3f).x + 22; if (w < 46) w = 46;
+    Rectangle r = { right - w, y, w, 22 };
+    rrBox(r, 1.0f, on ? alpha(accent, 50) : TRK, on ? alpha(accent, 220) : alpha(MUT, 110));
+    text_center(GX_REGULAR, t, r, 13, 0.3f, on ? accent : MUT);
+}
+// UI scale: logical units -> device pixels. Windows reports the monitor's DPI
+// scale while the window itself is sized in pixels, so the UI follows it. On
+// macOS the OS scales a point-sized framebuffer for us (TIMP_UI_SCALE overrides).
+static float ui_scale(void) {
+    static float forced = -1;
+    if (forced < 0) { const char *e = getenv("TIMP_UI_SCALE"); forced = e ? (float)atof(e) : 0; }
+    if (forced >= 0.5f) return forced > 4 ? 4 : forced;
+#ifdef _WIN32
+    float d = GetWindowScaleDPI().x;
+    return d < 1 ? 1 : d > 4 ? 4 : d;
+#else
+    return 1.0f;
+#endif
 }
 static const char *basename_of(const char *path) {
     const char *a = strrchr(path, '/'), *b = strrchr(path, '\\');
@@ -172,12 +194,12 @@ static const char *basename_of(const char *path) {
 }
 static Color accent_from_image(Image *im) {
     Color *px = LoadImageColors(*im);
-    if (!px) return (Color){ 201, 164, 90, 255 };
+    if (!px) return ACCENT_DEFAULT;
     int n = im->width * im->height, step = n / 3000 + 1;
     long r = 0, g = 0, b = 0; int cnt = 0;
     for (int i = 0; i < n; i += step) { if (px[i].a < 16) continue; r += px[i].r; g += px[i].g; b += px[i].b; cnt++; }
     UnloadImageColors(px);
-    if (!cnt) return (Color){ 201, 164, 90, 255 };
+    if (!cnt) return ACCENT_DEFAULT;
     Vector3 hsv = ColorToHSV((Color){ (unsigned char)(r / cnt), (unsigned char)(g / cnt), (unsigned char)(b / cnt), 255 });
     float s = hsv.y; if (s < 0.35f) s = 0.45f; if (s > 0.85f) s = 0.70f;
     return ColorFromHSV(hsv.x, s, 0.86f);
@@ -187,10 +209,9 @@ static void make_cover(const char *path) {
     unsigned hh = 5381;
     for (const char *p = name; *p; p++) hh = hh * 33u + (unsigned char)*p;
     float hue = (float)(hh % 360);
-    int S = ARTS * SS;
+    int S = ARTS * COVER_SS;
     Image img = GenImageGradientLinear(S, S, 45, ColorFromHSV(hue, 0.45f, 0.34f), ColorFromHSV(fmodf(hue + 36, 360), 0.55f, 0.11f));
     ImageDrawCircleV(&img, (Vector2){ S * 0.32f, S * 0.30f }, (int)(S * 0.36f), ColorFromHSV(hue, 0.30f, 0.52f));
-    round_corners(&img, 16 * SS);
     g_cover = LoadTextureFromImage(img);
     SetTextureFilter(g_cover, TEXTURE_FILTER_BILINEAR);
     UnloadImage(img);
@@ -208,10 +229,9 @@ static void set_cover(const char *path) {
         Image im = { rgba, aw, ah, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
         int side = aw < ah ? aw : ah;
         ImageCrop(&im, (Rectangle){ (aw - side) / 2.0f, (ah - side) / 2.0f, (float)side, (float)side });
-        int S = ARTS * SS;
+        int S = ARTS * COVER_SS;
         ImageResize(&im, S, S);
         g_accent = accent_from_image(&im);
-        round_corners(&im, 16 * SS);
         g_cover = LoadTextureFromImage(im);
         SetTextureFilter(g_cover, TEXTURE_FILTER_BILINEAR);
         UnloadImage(im);
@@ -242,7 +262,7 @@ static void reset_now_playing(void) {
     g_meta[0] = 0; g_fmt[0] = 0; g_album[0] = 0;
     mediakeys_now_playing(NULL, NULL, NULL, NULL);
     g_lyrics.count = 0; g_lyrics.synced = false;
-    g_accent = (Color){ 201, 164, 90, 255 };
+    g_accent = ACCENT_DEFAULT;
     if (g_has_cover) { UnloadTexture(g_cover); g_has_cover = false; }
 }
 
@@ -422,14 +442,14 @@ static void text_backspace_utf8(char *buf) {
     size_t L = strlen(buf);
     if (L > 0) { L--; while (L > 0 && ((unsigned char)buf[L] & 0xC0) == 0x80) L--; buf[L] = 0; }
 }
-static void draw_fit(Font f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw) {
+static void draw_fit(int f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw) {
     char buf[512]; snprintf(buf, sizeof(buf), "%s", txt);
-    if (MeasureTextEx(f, buf, size, sp).x <= maxw) { DrawTextEx(f, buf, pos, size, sp, c); return; }
+    if (gx_measure(f, buf, size, sp).x <= maxw) { gx_text(f, buf, pos, size, sp, c); return; }
     for (int n = (int)strlen(buf); n > 1; n--) {
         buf[n - 1] = 0; char tmp[520]; snprintf(tmp, sizeof(tmp), "%s…", buf);
-        if (MeasureTextEx(f, tmp, size, sp).x <= maxw) { DrawTextEx(f, tmp, pos, size, sp, c); return; }
+        if (gx_measure(f, tmp, size, sp).x <= maxw) { gx_text(f, tmp, pos, size, sp, c); return; }
     }
-    DrawTextEx(f, buf, pos, size, sp, c);
+    gx_text(f, buf, pos, size, sp, c);
 }
 
 // ---------- sleep timer / output device helpers ----------
@@ -481,55 +501,57 @@ static Rectangle ctx_item_rect(Rectangle m, int i) {
 // Search field for the drawer tabs: magnifier, text/placeholder, caret, clear ×.
 static void draw_search_box(Rectangle r, Vector2 dmp, int frame) {
     bool hov = CheckCollisionPointRec(dmp, r);
-    rrBox(r, 0.35f, (Color){ 12, 11, 8, 255 }, g_search_focus ? alpha(g_accent, 170) : alpha(MUT, hov ? 160 : 90));
+    rrBox(r, 0.35f, FIELD, g_search_focus ? alpha(g_accent, 170) : alpha(MUT, hov ? 160 : 90));
     float mx = r.x + 14, my = r.y + 12;
     Color mc = g_search[0] ? g_accent : alpha(MUT, 180);
-    DrawRing((Vector2){ mx, my }, 3.4f, 4.8f, 0, 360, 20, mc);
-    DrawLineEx((Vector2){ mx + 3.4f, my + 3.4f }, (Vector2){ mx + 7.0f, my + 7.0f }, 1.6f, mc);
+    gx_arc(mx, my, 3.4f, 4.8f, 0, 360, mc);
+    gx_line_round((Vector2){ mx + 3.4f, my + 3.4f }, (Vector2){ mx + 7.0f, my + 7.0f }, 1.6f, mc);
     if (g_search[0]) {
         draw_fit(fSmall, g_search, (Vector2){ r.x + 27, r.y + 6 }, 14, 0.2f, TXT, r.width - 54);
         float xx = r.x + r.width - 14, xy = r.y + r.height / 2;
         Color xc = (hov && dmp.x >= r.x + r.width - 26) ? TXT : alpha(MUT, 170);
-        DrawLineEx((Vector2){ xx - 4, xy - 4 }, (Vector2){ xx + 4, xy + 4 }, 1.6f, xc);
-        DrawLineEx((Vector2){ xx + 4, xy - 4 }, (Vector2){ xx - 4, xy + 4 }, 1.6f, xc);
+        ic_cross(xx, xy, 4, 1.6f, xc);
     } else if (!g_search_focus) {
-        DrawTextEx(fSmall, "Search", (Vector2){ r.x + 27, r.y + 6 }, 14, 0.2f, alpha(MUT, 120));
+        gx_text(fSmall, "Search", (Vector2){ r.x + 27, r.y + 6 }, 14, 0.2f, alpha(MUT, 120));
     }
     if (g_search_focus && ((frame / 30) & 1) == 0) {
-        Vector2 tw = MeasureTextEx(fSmall, g_search, 14, 0.2f);
+        Vector2 tw = gx_measure(fSmall, g_search, 14, 0.2f);
         float cx = r.x + 28 + (tw.x < r.width - 54 ? tw.x : r.width - 54);
-        DrawRectangle((int)cx, (int)r.y + 6, 1, 14, alpha(TXT, 220));
+        gx_rect((Rectangle){ cx, r.y + 6, 1, 14 }, alpha(TXT, 220));
     }
 }
 
 // ---------- crisp vector transport icons ----------
 static void ic_play(float cx, float cy, float r, Color c) {
-    DrawTriangle((Vector2){ cx - r * 0.7f, cy - r }, (Vector2){ cx - r * 0.7f, cy + r }, (Vector2){ cx + r, cy }, c);
+    gx_tri((Vector2){ cx - r * 0.7f, cy - r }, (Vector2){ cx - r * 0.7f, cy + r }, (Vector2){ cx + r, cy }, r * 0.14f, c);
 }
 static void ic_pause(float cx, float cy, float r, Color c) {
-    float w = r * 0.42f;
-    DrawRectangleRounded((Rectangle){ cx - r * 0.62f, cy - r, w, 2 * r }, 0.6f, 6, c);
-    DrawRectangleRounded((Rectangle){ cx + r * 0.20f, cy - r, w, 2 * r }, 0.6f, 6, c);
+    float w = r * 0.46f;
+    gx_rrect((Rectangle){ cx - r * 0.62f, cy - r, w, 2 * r }, w * 0.3f, c);
+    gx_rrect((Rectangle){ cx + r * 0.16f, cy - r, w, 2 * r }, w * 0.3f, c);
 }
 static void ic_prev(float cx, float cy, float r, Color c) {
-    DrawRectangleRounded((Rectangle){ cx - r, cy - r, r * 0.28f, 2 * r }, 0.8f, 4, c);
-    DrawTriangle((Vector2){ cx + r, cy - r }, (Vector2){ cx - r * 0.35f, cy }, (Vector2){ cx + r, cy + r }, c);
+    gx_rrect((Rectangle){ cx - r, cy - r, r * 0.28f, 2 * r }, r * 0.1f, c);
+    gx_tri((Vector2){ cx + r, cy - r }, (Vector2){ cx - r * 0.35f, cy }, (Vector2){ cx + r, cy + r }, r * 0.12f, c);
 }
 static void ic_next(float cx, float cy, float r, Color c) {
-    DrawRectangleRounded((Rectangle){ cx + r - r * 0.28f, cy - r, r * 0.28f, 2 * r }, 0.8f, 4, c);
-    DrawTriangle((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.35f, cy }, c);
+    gx_rrect((Rectangle){ cx + r - r * 0.28f, cy - r, r * 0.28f, 2 * r }, r * 0.1f, c);
+    gx_tri((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.35f, cy }, r * 0.12f, c);
 }
 static void ic_shuffle(float cx, float cy, float r, Color c) {
-    float th = 2.2f;
-    DrawLineEx((Vector2){ cx - r, cy - r * 0.55f }, (Vector2){ cx + r * 0.55f, cy + r * 0.55f }, th, c);
-    DrawLineEx((Vector2){ cx - r, cy + r * 0.55f }, (Vector2){ cx + r * 0.55f, cy - r * 0.55f }, th, c);
-    // arrow tips
-    DrawTriangle((Vector2){ cx + r, cy - r * 0.55f }, (Vector2){ cx + r * 0.4f, cy - r * 0.95f }, (Vector2){ cx + r * 0.45f, cy - r * 0.15f }, c);
-    DrawTriangle((Vector2){ cx + r, cy + r * 0.55f }, (Vector2){ cx + r * 0.45f, cy + r * 0.15f }, (Vector2){ cx + r * 0.4f, cy + r * 0.95f }, c);
+    float th = 1.8f, h = r * 0.55f, k = r * 0.30f, a = r * 0.34f;
+    for (int m = -1; m <= 1; m += 2) {      // two mirrored strands: tail, diagonal, arrow
+        float y0 = cy - m * h, y1 = cy + m * h;
+        gx_line_round((Vector2){ cx - r, y0 }, (Vector2){ cx - k, y0 }, th, c);
+        gx_line_round((Vector2){ cx - k, y0 }, (Vector2){ cx + k, y1 }, th, c);
+        gx_line_round((Vector2){ cx + k, y1 }, (Vector2){ cx + r, y1 }, th, c);
+        gx_line_round((Vector2){ cx + r - a, y1 - a }, (Vector2){ cx + r, y1 }, th, c);
+        gx_line_round((Vector2){ cx + r - a, y1 + a }, (Vector2){ cx + r, y1 }, th, c);
+    }
 }
 static void ic_repeat(float cx, float cy, float r, Color c) {
-    DrawRing((Vector2){ cx, cy }, r - 2.2f, r, 35, 320, 32, c);
-    DrawTriangle((Vector2){ cx + r * 0.95f, cy - r * 0.75f }, (Vector2){ cx + r * 0.35f, cy - r * 0.55f }, (Vector2){ cx + r * 0.95f, cy + r * 0.05f }, c);
+    gx_arc(cx, cy, r - 2.2f, r, 35, 320, c);
+    gx_tri((Vector2){ cx + r * 0.95f, cy - r * 0.75f }, (Vector2){ cx + r * 0.35f, cy - r * 0.55f }, (Vector2){ cx + r * 0.95f, cy + r * 0.05f }, 0, c);
 }
 
 #ifdef _WIN32
@@ -558,12 +580,6 @@ static const char *UI_REGULAR[]  = { "/usr/share/fonts/truetype/dejavu/DejaVuSan
                                      "/usr/share/fonts/TTF/DejaVuSans.ttf" };
 #endif
 
-static Font load_ui_font(const char **cands, int n, int px, int *cps, int cpc) {
-    for (int i = 0; i < n; i++)
-        if (FileExists(cands[i])) return LoadFontEx(cands[i], px, cps, cpc);
-    return LoadFontEx(cands[0], px, cps, cpc);   // missing everywhere → raylib default
-}
-
 int main(int argc, char **argv) {
 #ifdef _WIN32
     // Stable taskbar identity. Without it the Win11 taskbar keys the app by exe
@@ -582,17 +598,20 @@ int main(int argc, char **argv) {
 
     // Single instance: if a Timp is already running, hand it our song(s) (or just
     // raise it) and bow out before creating a window or grabbing the audio device.
-    if (!singleinst_acquire()) {
+    // Dev hook: TIMP_SHOT renders the UI offscreen into a PNG and exits. It runs
+    // hidden, silent, beside a running Timp, and leaves the saved config alone.
+    bool shot = getenv("TIMP_SHOT") != NULL;
+    if (!shot && !singleinst_acquire()) {
         bool sent = false;
         for (int i = 1; i < argn; i++) if (singleinst_send_file(args[i])) sent = true;
         if (!sent) singleinst_send_focus();
         return 0;
     }
-    singleinst_listen_start();
+    if (!shot) singleinst_listen_start();
     os_open_files_handler_install();   // Finder "Open With" → the same queue
 
     playlist_init(&g_pl);
-    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_UNDECORATED);
+    SetConfigFlags(FLAG_WINDOW_UNDECORATED | (shot ? FLAG_WINDOW_HIDDEN : 0));
     SetTraceLogLevel(LOG_WARNING);
     InitWindow(WW, WH, "Timp");
     int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
@@ -602,28 +621,15 @@ int main(int argc, char **argv) {
 
     g_audio = audio_create();
 
-    // Glyph coverage: ASCII + Latin-1 + Latin Extended-A/B covers Turkish
-    // (ı ş ğ ç ö ü İ) and Western/Central-European accents; plus punctuation.
-    static int cps[640]; int cpc = 0;
-    for (int c = 0x20; c <= 0x24F; c++) cps[cpc++] = c;
-    static const int extra[] = { 0x2026, 0x2022, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2039, 0x203A };
-    for (unsigned i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) cps[cpc++] = extra[i];
-
-    const int nsb = (int)(sizeof(UI_SEMIBOLD) / sizeof(UI_SEMIBOLD[0]));
-    const int nrg = (int)(sizeof(UI_REGULAR) / sizeof(UI_REGULAR[0]));
-    fTitle = load_ui_font(UI_SEMIBOLD, nsb, 30 * SS, cps, cpc);
-    fMeta  = load_ui_font(UI_REGULAR,  nrg, 16 * SS, cps, cpc);
-    fSmall = load_ui_font(UI_REGULAR,  nrg, 14 * SS, cps, cpc);
-    fEye   = load_ui_font(UI_REGULAR,  nrg, 12 * SS, cps, cpc);
-    SetTextureFilter(fTitle.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(fMeta.texture,  TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(fSmall.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(fEye.texture,   TEXTURE_FILTER_BILINEAR);
-
-    // Wide enough to hold the player plus the fully-extended drawer; we blit only
-    // the currently-visible width to the (resizable) window each frame.
-    RenderTexture2D target = LoadRenderTexture(WMAXW * SS, WH * SS);
-    SetTextureFilter(target.texture, TEXTURE_FILTER_BILINEAR);
+    // Shapes and text are drawn at native resolution by gx (SDF shapes, a glyph
+    // cache per pixel size) — no supersampled target, nothing stretched.
+    gx_init();
+    gx_font_face(GX_SEMIBOLD, UI_SEMIBOLD, (int)(sizeof(UI_SEMIBOLD) / sizeof(UI_SEMIBOLD[0])));
+    gx_font_face(GX_REGULAR,  UI_REGULAR,  (int)(sizeof(UI_REGULAR) / sizeof(UI_REGULAR[0])));
+    float S = ui_scale();
+    gx_set_scale(S);
+    if (S != 1.0f) SetWindowSize((int)roundf(WW * S), (int)roundf(WH * S));
+    RenderTexture2D shot_rt = { 0 };   // TIMP_SHOT draws here instead of the (hidden) window
 
     // app/taskbar icon — the shared procedural mark (icon.h), same artwork as
     // the embedded .ico; several sizes so title bar / taskbar / Alt-Tab stay crisp
@@ -649,7 +655,7 @@ int main(int argc, char **argv) {
     g_prev_mode = (cfg.prev_mode == 1) ? 1 : 0;
     g_hisashi_menubar = cfg.hisashi_menubar;
     menubar_init(TIMP_VERSION);
-    menubar_set_enabled(g_hisashi_menubar);
+    menubar_set_enabled(g_hisashi_menubar && !shot);
     if (g_audio) {
         audio_set_volume(g_audio, cfg.volume);
         Eq *e0 = audio_get_eq(g_audio);
@@ -693,15 +699,16 @@ int main(int argc, char **argv) {
         g_drawer_anim = approach(g_drawer_anim, g_show_queue ? 1.0f : 0.0f, dt);
         if (g_drawer_anim < 0.0008f) g_drawer_anim = 0.0f;
         if (g_drawer_anim > 0.9992f) g_drawer_anim = 1.0f;
-        int dw         = (int)(DRAWER_W * g_drawer_anim + 0.5f);  // visible drawer width
-        int curW       = WW + dw;                                 // current logical width
-        int playerOffX = (g_side == 1) ? DRAWER_W : 0;            // player origin in the target
-        int drawerOffX = (g_side == 1) ? 0 : WW;                  // drawer origin in the target
-        int blitX      = (g_side == 1) ? (DRAWER_W - dw) : 0;     // left edge of the visible slice
-        int playerShift = (g_side == 1) ? dw : 0;                 // screen->player-local x shift
-        int drawerShift = (g_side == 1) ? (dw - DRAWER_W) : WW;   // screen->drawer-local x shift
+        S = ui_scale(); gx_set_scale(S);                          // follows the monitor the window is on
+        int dw     = (int)(DRAWER_W * g_drawer_anim + 0.5f);      // visible drawer width (logical)
+        int dwpx   = (int)roundf(dw * S);                         // ... in device pixels
+        int wwpx   = (int)roundf(WW * S), whpx = (int)roundf(WH * S);
+        int curWpx = wwpx + dwpx;                                 // window width right now
+        float playerShift = (g_side == 1) ? dwpx / S : 0;              // screen->player-local x shift (logical)
+        float drawerShift = (g_side == 1) ? dwpx / S - DRAWER_W : WW;  // screen->drawer-local x shift (logical)
         bool loaded  = g_audio && audio_is_loaded(g_audio);
         bool playing = g_audio && audio_is_playing(g_audio);
+        if (shot && g_audio) audio_set_fade(g_audio, 0.0f);
         if (!g_show_settings) g_dev_open = false;
 
         // ---- sleep timer: fade the last SLEEP_FADE seconds out, then pause ----
@@ -751,7 +758,7 @@ int main(int argc, char **argv) {
         {
             char fwd[4096];
             int firstNew = -1;
-            while (singleinst_poll_file(fwd, sizeof fwd)) {
+            while (!shot && singleinst_poll_file(fwd, sizeof fwd)) {
                 playlist_add(&g_pl, fwd);
                 if (firstNew < 0) firstNew = playlist_count(&g_pl) - 1;
             }
@@ -759,7 +766,7 @@ int main(int argc, char **argv) {
                 playlist_play_index(&g_pl, firstNew);
                 load_file(playlist_current(&g_pl));
             }
-            if (singleinst_poll_focus()) os_focus_window(GetWindowHandle());
+            if (!shot && singleinst_poll_focus()) os_focus_window(GetWindowHandle());
         }
         // drag-drop APPENDS to the queue (keeps what's already there)
         if (IsFileDropped()) {
@@ -771,24 +778,24 @@ int main(int argc, char **argv) {
             if (!wasLoaded && playlist_count(&g_pl) > before) load_file(playlist_current(&g_pl));
         }
 
-        Vector2 rawmp = GetMousePosition();
+        Vector2 rawmp = GetMousePosition(); rawmp.x /= S; rawmp.y /= S;   // logical units
         Vector2 mp  = { rawmp.x - playerShift, rawmp.y };   // player-local mouse (rects live in [0,WW])
         Vector2 dmp = { rawmp.x - drawerShift, rawmp.y };   // drawer-local mouse (rects live in [0,DRAWER_W])
         // window drag from the empty part of the top bar (player, or the open drawer's top strip)
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && mp.y < TBH && mp.x > 74 && mp.x < WW - 66) { dragging = true; dragGrab = mp; }
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && mp.y < TBH && mp.x > 170 && mp.x < WW - 66) { dragging = true; dragGrab = mp; }
         else if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && dw > 0 && dmp.y < TBH && dmp.x > 0 && dmp.x < DRAWER_W) { dragging = true; dragGrab = mp; }
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) dragging = false;
         if (dragging && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
             Vector2 wp = GetWindowPosition();
-            SetWindowPosition((int)(wp.x + mp.x - dragGrab.x), (int)(wp.y + mp.y - dragGrab.y));
+            SetWindowPosition((int)(wp.x + (mp.x - dragGrab.x) * S), (int)(wp.y + (mp.y - dragGrab.y) * S));
             Vector2 wp2 = GetWindowPosition();                 // track the closed-window anchor
-            g_base_x = (int)wp2.x + (g_side == 1 ? dw : 0);
+            g_base_x = (int)wp2.x + (g_side == 1 ? dwpx : 0);
             g_base_y = (int)wp2.y;
         } else {
             // Keep the OS window sized/positioned to the drawer slide. Right side grows
             // rightward (X fixed); left side grows leftward (X moves so the player stays put).
-            int wantX = (g_side == 1) ? g_base_x - dw : g_base_x;
-            if (GetScreenWidth() != curW) SetWindowSize(curW, WH);
+            int wantX = (g_side == 1) ? g_base_x - dwpx : g_base_x;
+            if (GetScreenWidth() != curWpx || GetScreenHeight() != whpx) SetWindowSize(curWpx, whpx);
             Vector2 wp2 = GetWindowPosition();
             if ((int)wp2.x != wantX || (int)wp2.y != g_base_y) SetWindowPosition(wantX, g_base_y);
         }
@@ -817,7 +824,7 @@ int main(int argc, char **argv) {
         Rectangle volRect = { (float)(PAD + 24), (float)volY, (float)(WW - 2 * PAD - 24), 6 };
         int qcount = playlist_count(&g_pl);
         // ---- drawer layout (logical coords within its own [0,DRAWER_W] strip) ----
-        Rectangle dCard    = { 12, TBH + 8, DRAWER_W - 24, WH - (TBH + 8) - 16 };
+        Rectangle dCard    = { 12, TBH + 6, DRAWER_W - 24, WH - (TBH + 6) - 16 };   // top edge lines up with the art square
         const int dRowH    = 34;
         DLayout   dl       = drawer_layout(dCard, g_drawer_view);
         int       dTotal   = (g_show_queue || dw > 0) ? drawer_filter_build(g_drawer_view) : 0;   // rows the open tab shows
@@ -831,9 +838,9 @@ int main(int argc, char **argv) {
         // EQ panel geometry (lives in the art square)
         int eqTop = (int)artR.y + 60, eqBot = (int)(artR.y + artR.height) - 48;
         float eqSp = artR.width / 10.0f;
-        Rectangle presetR = { artR.x + 112, artR.y + 12, 132, 22 };
-        Rectangle onR   = { artR.x + artR.width - 150, artR.y + 12, 56, 22 };
-        Rectangle flatR = { artR.x + artR.width - 86, artR.y + 12, 70, 22 };
+        Rectangle presetR = { artR.x + 128, artR.y + 12, 132, 22 };
+        Rectangle onR   = { artR.x + artR.width - 132, artR.y + 12, 50, 22 };
+        Rectangle flatR = { artR.x + artR.width - 76, artR.y + 12, 60, 22 };
         Eq *eq = g_audio ? audio_get_eq(g_audio) : NULL;
 
         // ---- hover targets ----
@@ -901,9 +908,9 @@ int main(int argc, char **argv) {
                 g_dev_open = false;                      // any click inside closes it
             }
             else if (g_show_settings && CheckCollisionPointRec(mp, artR)) {
-                int ry0 = (int)artR.y + 46, rowH = 26;   // 9 rows must clear the DATA FOLDER block at +286
+                int ry0 = (int)artR.y + 42, rowH = 26;   // 9 rows must clear the DATA FOLDER block at +286
                 int row = ((int)mp.y - ry0) / rowH;
-                Rectangle foldBtn = { artR.x + 20, artR.y + 318, 130, 24 };
+                Rectangle foldBtn = { artR.x + 20, artR.y + 330, 124, 26 };
                 if ((int)mp.y >= ry0 && row >= 0 && row < 9) {
                     if (row == 0) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); }
                     else if (row == 1) playlist_set_shuffle(&g_pl, !playlist_shuffle(&g_pl));
@@ -1140,52 +1147,54 @@ int main(int argc, char **argv) {
             else { g_peaks[i] -= 0.012f; if (g_peaks[i] < 0) g_peaks[i] = 0; }
         }
 
-        // ===== draw (into supersampled target) =====
-        BeginTextureMode(target);
+        // ===== draw (native resolution; gx anti-aliases every shape and glyph) =====
+        if (shot) {
+            if (shot_rt.texture.width != curWpx || shot_rt.texture.height != whpx) {
+                if (shot_rt.id) UnloadRenderTexture(shot_rt);
+                shot_rt = LoadRenderTexture(curWpx, whpx);
+            }
+            BeginTextureMode(shot_rt);
+        } else BeginDrawing();
         ClearBackground(BG1);
         rlPushMatrix();
-        rlScalef((float)SS, (float)SS, 1.0f);
+        rlScalef(S, S, 1.0f);
 
         // ================= playlist drawer (extends out the side) =================
         if (dw > 0) {
             rlPushMatrix();
-            rlTranslatef((float)drawerOffX, 0, 0);
-            DrawRectangleGradientV(0, 0, DRAWER_W, WH, BG0, BG1);                                  // strip matches player bg
-            DrawRectangle((g_side == 1) ? DRAWER_W - 1 : 0, 0, 1, WH, (Color){ 0, 0, 0, 70 });     // seam
-            rrBox(dCard, 0.05f, CARDBG, (Color){ 255, 255, 255, 16 });
+            rlTranslatef(drawerShift, 0, 0);
+            gx_grad_v((Rectangle){ 0, 0, DRAWER_W, WH }, BG0, BG1);                                  // strip matches player bg
+            gx_rect((Rectangle){ (g_side == 1) ? DRAWER_W - 1 : 0, 0, 1, WH }, (Color){ 0, 0, 0, 70 });     // seam
+            card(dCard);
 
             if (g_confirm_overwrite) {
                 const char *q1 = "Overwrite playlist";
                 char q2[PL_NAME_MAX + 4]; snprintf(q2, sizeof(q2), "\"%s\"?", g_name_buf);
-                Vector2 w1 = MeasureTextEx(fMeta, q1, 16, 0.3f), w2 = MeasureTextEx(fMeta, q2, 16, 0.3f);
-                DrawTextEx(fMeta, q1, (Vector2){ dCard.x + (dCard.width - w1.x) / 2, dCard.y + dCard.height / 2 - 46 }, 16, 0.3f, TXT);
-                DrawTextEx(fMeta, q2, (Vector2){ dCard.x + (dCard.width - w2.x) / 2, dCard.y + dCard.height / 2 - 22 }, 16, 0.3f, alpha(g_accent, 230));
+                Vector2 w1 = gx_measure(fMeta, q1, 16, 0.3f), w2 = gx_measure(fMeta, q2, 16, 0.3f);
+                gx_text(fMeta, q1, (Vector2){ dCard.x + (dCard.width - w1.x) / 2, dCard.y + dCard.height / 2 - 46 }, 16, 0.3f, TXT);
+                gx_text(fMeta, q2, (Vector2){ dCard.x + (dCard.width - w2.x) / 2, dCard.y + dCard.height / 2 - 22 }, 16, 0.3f, alpha(g_accent, 230));
                 bool hy = CheckCollisionPointRec(dmp, dYesR), hn = CheckCollisionPointRec(dmp, dNoR);
-                rrFill(dYesR, 0.4f, hy ? g_accent : alpha(g_accent, 110));
-                Vector2 yw = MeasureTextEx(fSmall, "Overwrite", 13, 0.3f);
-                DrawTextEx(fSmall, "Overwrite", (Vector2){ dYesR.x + (dYesR.width - yw.x) / 2, dYesR.y + 8 }, 13, 0.3f, hy ? BG1 : TXT);
+                rr(dYesR, 0.4f, hy ? g_accent : alpha(g_accent, 110));
+                text_center(fSmall, "Overwrite", dYesR, 13, 0.3f, hy ? BG1 : TXT);
                 rrBox(dNoR, 0.4f, CARDBG, hn ? alpha(TXT, 220) : alpha(MUT, 150));
-                Vector2 nw = MeasureTextEx(fSmall, "Cancel", 13, 0.3f);
-                DrawTextEx(fSmall, "Cancel", (Vector2){ dNoR.x + (dNoR.width - nw.x) / 2, dNoR.y + 8 }, 13, 0.3f, hn ? TXT : MUT);
+                text_center(fSmall, "Cancel", dNoR, 13, 0.3f, hn ? TXT : MUT);
             } else if (g_naming) {
                 // centered naming modal — its own field + Save/Cancel, so nothing overlaps
                 const char *lbl = "Name this playlist";
-                Vector2 lw = MeasureTextEx(fMeta, lbl, 16, 0.3f);
-                DrawTextEx(fMeta, lbl, (Vector2){ dCard.x + (dCard.width - lw.x) / 2, dCard.y + dCard.height / 2 - 58 }, 16, 0.3f, TXT);
+                Vector2 lw = gx_measure(fMeta, lbl, 16, 0.3f);
+                gx_text(fMeta, lbl, (Vector2){ dCard.x + (dCard.width - lw.x) / 2, dCard.y + dCard.height / 2 - 58 }, 16, 0.3f, TXT);
                 Rectangle fld = { dCard.x + 22, dCard.y + dCard.height / 2 - 30, dCard.width - 44, 34 };
-                rrBox(fld, 0.3f, (Color){ 12, 11, 8, 255 }, alpha(g_accent, 170));
+                rrBox(fld, 0.3f, FIELD, alpha(g_accent, 170));
                 draw_fit(fMeta, g_name_buf, (Vector2){ fld.x + 12, fld.y + 8 }, 18, 0.3f, TXT, fld.width - 26);
-                Vector2 tw = MeasureTextEx(fMeta, g_name_buf, 18, 0.3f);
+                Vector2 tw = gx_measure(fMeta, g_name_buf, 18, 0.3f);
                 float caretx = fld.x + 13 + (tw.x < fld.width - 26 ? tw.x : fld.width - 26);
-                if (((frame / 30) & 1) == 0) DrawRectangle((int)caretx, (int)(fld.y + 9), 2, 18, alpha(TXT, 220));
+                if (((frame / 30) & 1) == 0) gx_rect((Rectangle){ caretx, fld.y + 9, 2, 18 }, alpha(TXT, 220));
                 bool active = (g_name_buf[0] != 0);
                 bool hy = CheckCollisionPointRec(dmp, dYesR), hn = CheckCollisionPointRec(dmp, dNoR);
-                rrFill(dYesR, 0.4f, active ? (hy ? g_accent : alpha(g_accent, 130)) : alpha(MUT, 45));
-                Vector2 yw = MeasureTextEx(fSmall, "Save", 13, 0.3f);
-                DrawTextEx(fSmall, "Save", (Vector2){ dYesR.x + (dYesR.width - yw.x) / 2, dYesR.y + 8 }, 13, 0.3f, active ? BG1 : alpha(MUT, 120));
+                rr(dYesR, 0.4f, active ? (hy ? g_accent : alpha(g_accent, 130)) : alpha(MUT, 45));
+                text_center(fSmall, "Save", dYesR, 13, 0.3f, active ? BG1 : alpha(MUT, 120));
                 rrBox(dNoR, 0.4f, CARDBG, hn ? alpha(TXT, 220) : alpha(MUT, 150));
-                Vector2 nw = MeasureTextEx(fSmall, "Cancel", 13, 0.3f);
-                DrawTextEx(fSmall, "Cancel", (Vector2){ dNoR.x + (dNoR.width - nw.x) / 2, dNoR.y + 8 }, 13, 0.3f, hn ? TXT : MUT);
+                text_center(fSmall, "Cancel", dNoR, 13, 0.3f, hn ? TXT : MUT);
             } else {
                 if (g_drawer_view != 1) {
                     // --- tabs: Playlist | Queue ---
@@ -1196,21 +1205,18 @@ int main(int argc, char **argv) {
                         bool active = (g_drawer_view == tview[i]);
                         bool ht = CheckCollisionPointRec(dmp, tabs[i]);
                         if (active) rrBox(tabs[i], 0.4f, alpha(g_accent, 40), alpha(g_accent, 200));
-                        else if (ht) rrFill(tabs[i], 0.4f, (Color){ 255, 255, 255, 12 });
-                        Vector2 tw = MeasureTextEx(fSmall, tlbl[i], 14, 0.3f);
-                        DrawTextEx(fSmall, tlbl[i], (Vector2){ tabs[i].x + (tabs[i].width - tw.x) / 2, tabs[i].y + 5 }, 14, 0.3f,
-                                   active ? g_accent : (ht ? TXT : MUT));
+                        else if (ht) rr(tabs[i], 0.4f, (Color){ 255, 255, 255, 12 });
+                        text_center(fSmall, tlbl[i], tabs[i], 14, 0.3f, active ? g_accent : (ht ? TXT : MUT));
                     }
                     // count (+ clear × on the playlist tab) at the right of the tab row
                     char cnt[16]; snprintf(cnt, sizeof(cnt), "%d", qcount);
-                    Vector2 cw = MeasureTextEx(fSmall, cnt, 13, 0.5f);
-                    DrawTextEx(fSmall, cnt, (Vector2){ dClearR.x - 10 - cw.x, dCard.y + 14 }, 13, 0.5f, alpha(MUT, 150));
+                    Vector2 cw = gx_measure(fSmall, cnt, 13, 0.5f);
+                    gx_text(fSmall, cnt, (Vector2){ dClearR.x - 10 - cw.x, dCard.y + 16 }, 13, 0.5f, alpha(MUT, 150));
                     if (g_drawer_view == 0 && qcount > 0) {
                         bool hc = CheckCollisionPointRec(dmp, dClearR);
                         float cx2 = dClearR.x + dClearR.width / 2.0f, cy2 = dClearR.y + dClearR.height / 2.0f;
                         Color cc = hc ? alpha(g_accent, 230) : alpha(MUT, 160);
-                        DrawLineEx((Vector2){ cx2 - 5, cy2 - 5 }, (Vector2){ cx2 + 5, cy2 + 5 }, 1.7f, cc);
-                        DrawLineEx((Vector2){ cx2 + 5, cy2 - 5 }, (Vector2){ cx2 - 5, cy2 + 5 }, 1.7f, cc);
+                        ic_cross(cx2, cy2, 4, 1.6f, cc);
                     }
                     draw_search_box(dl.search, dmp, frame);
                 }
@@ -1220,34 +1226,33 @@ int main(int argc, char **argv) {
                     const char *title = pname[0] ? pname : "Untitled playlist";
                     draw_fit(fMeta, title, (Vector2){ dCard.x + 14, dCard.y + 46 }, 17, 0.3f, pname[0] ? TXT : alpha(TXT, 175), dCard.width - 28);
                     if (playlist_dirty(&g_pl)) {
-                        Vector2 tw = MeasureTextEx(fMeta, title, 17, 0.3f);
+                        Vector2 tw = gx_measure(fMeta, title, 17, 0.3f);
                         float dx = dCard.x + 18 + (tw.x < dCard.width - 42 ? tw.x : dCard.width - 42);
-                        DrawCircle((int)dx, (int)(dCard.y + 55), 3, g_accent);
+                        gx_circle(dx, dCard.y + 55, 3, g_accent);
                     }
                     bool sActive = (playlist_dirty(&g_pl) && qcount > 0);
                     bool hs = CheckCollisionPointRec(dmp, dSaveR);
-                    rrFill(dSaveR, 0.4f, sActive ? (hs ? g_accent : alpha(g_accent, 130)) : alpha(MUT, 45));
-                    Vector2 sw = MeasureTextEx(fSmall, "Save", 14, 0.3f);
-                    DrawTextEx(fSmall, "Save", (Vector2){ dSaveR.x + (dSaveR.width - sw.x) / 2, dSaveR.y + 7 }, 14, 0.3f, sActive ? BG1 : alpha(MUT, 120));
+                    rr(dSaveR, 0.4f, sActive ? (hs ? g_accent : alpha(g_accent, 130)) : alpha(MUT, 45));
+                    text_center(fSmall, "Save", dSaveR, 14, 0.3f, sActive ? BG1 : alpha(MUT, 120));
                     bool ho = CheckCollisionPointRec(dmp, dOpenR);
                     rrBox(dOpenR, 0.4f, CARDBG, ho ? alpha(TXT, 220) : alpha(MUT, 150));
-                    Vector2 ow2 = MeasureTextEx(fSmall, "Open", 14, 0.3f);
-                    DrawTextEx(fSmall, "Open", (Vector2){ dOpenR.x + (dOpenR.width - ow2.x) / 2, dOpenR.y + 7 }, 14, 0.3f, ho ? TXT : MUT);
+                    text_center(fSmall, "Open", dOpenR, 14, 0.3f, ho ? TXT : MUT);
                 } else if (g_drawer_view == 2) {
-                    DrawTextEx(fEye, "UP NEXT", (Vector2){ dCard.x + 14, dCard.y + 47 }, 11, 2.0f, alpha(g_accent, 190));
+                    gx_text(fEye, "UP NEXT", (Vector2){ dCard.x + 14, dCard.y + 47 }, 11, 2.0f, alpha(g_accent, 190));
                     char sh[48];
                     snprintf(sh, sizeof(sh), "%s%s", playlist_shuffle(&g_pl) ? "shuffle on" : "playlist order",
                              playlist_queue_edited(&g_pl) ? " \xc2\xb7 edited" : "");
-                    Vector2 shw = MeasureTextEx(fSmall, sh, 12, 0.3f);
-                    DrawTextEx(fSmall, sh, (Vector2){ dCard.x + dCard.width - 14 - shw.x, dCard.y + 46 }, 12, 0.3f, alpha(MUT, 160));
+                    Vector2 shw = gx_measure(fSmall, sh, 12, 0.3f);
+                    gx_text(fSmall, sh, (Vector2){ dCard.x + dCard.width - 14 - shw.x, dCard.y + 46 }, 12, 0.3f, alpha(MUT, 160));
                 } else {
-                    DrawTextEx(fMeta, "Saved playlists", (Vector2){ dCard.x + 14, dCard.y + 13 }, 17, 0.3f, alpha(TXT, 175));
+                    gx_text(fMeta, "Saved playlists", (Vector2){ dCard.x + 14, dCard.y + 13 }, 17, 0.3f, alpha(TXT, 175));
                     bool ho = CheckCollisionPointRec(dmp, dOpenR);
                     rrBox(dOpenR, 0.4f, CARDBG, ho ? alpha(TXT, 220) : alpha(MUT, 150));
-                    Vector2 ow2 = MeasureTextEx(fSmall, "< Back", 14, 0.3f);
-                    DrawTextEx(fSmall, "< Back", (Vector2){ dOpenR.x + (dOpenR.width - ow2.x) / 2, dOpenR.y + 7 }, 14, 0.3f, ho ? TXT : MUT);
+                    text_center(fSmall, "\xe2\x80\xb9 Back", dOpenR, 14, 0.3f, ho ? TXT : MUT);
                 }
                 // --- list area ---
+                char widest[16]; snprintf(widest, sizeof(widest), "%d", qcount > 9 ? qcount : 10);
+                float nameX = dCard.x + 14 + gx_measure(fSmall, widest, 13, 1.0f).x + 12;   // names start clear of the widest number
                 if (g_drawer_view == 0) {
                     int cur = playlist_index(&g_pl);
                     for (int r = 0; r < dl.visible; r++) {
@@ -1259,32 +1264,31 @@ int main(int argc, char **argv) {
                         bool hov = CheckCollisionPointRec(dmp, (Rectangle){ dCard.x, ry, dCard.width, (float)dRowH });
                         bool isDrag = (g_q_drag_view == 0 && idx == g_q_drag);
                         Rectangle row = { dCard.x + 6, ry, dCard.width - 12, (float)dRowH - 4 };
-                        if (isCur)        DrawRectangleRounded(row, 0.35f, 6, alpha(g_accent, 32));
-                        else if (isDrag)  DrawRectangleRounded(row, 0.35f, 6, (Color){ 255, 255, 255, 22 });
-                        else if (hov)     DrawRectangleRounded(row, 0.35f, 6, (Color){ 255, 255, 255, 12 });
+                        if (isCur)        rr(row, 0.35f, alpha(g_accent, 32));
+                        else if (isDrag)  rr(row, 0.35f, (Color){ 255, 255, 255, 22 });
+                        else if (hov)     rr(row, 0.35f, (Color){ 255, 255, 255, 12 });
                         char num[16]; snprintf(num, sizeof(num), "%d", idx + 1);
-                        DrawTextEx(fSmall, num, (Vector2){ dCard.x + 14, ry + 9 }, 13, 1.0f, isCur ? g_accent : alpha(MUT, 140));
+                        gx_text(fSmall, num, (Vector2){ dCard.x + 14, ry + 9 }, 13, 1.0f, isCur ? g_accent : alpha(MUT, 140));
                         char nm[256]; row_display_name(g_pl.paths[idx], nm, sizeof(nm));
-                        draw_fit(fMeta, nm, (Vector2){ dCard.x + 40, ry + 7 }, 15, 0.2f, isCur ? TXT : alpha(TXT, 205), dCard.width - 80);
+                        draw_fit(fMeta, nm, (Vector2){ nameX, ry + 6 }, 15, 0.2f, isCur ? TXT : alpha(TXT, 205), dCard.x + dCard.width - 34 - nameX);
                         if (hov || isDrag) {
                             float xx = dCard.x + dCard.width - 17, xy = ry + (dRowH - 4) / 2.0f;
                             Color xc = alpha(TXT, 210);
-                            DrawLineEx((Vector2){ xx - 5, xy - 5 }, (Vector2){ xx + 5, xy + 5 }, 1.7f, xc);
-                            DrawLineEx((Vector2){ xx + 5, xy - 5 }, (Vector2){ xx - 5, xy + 5 }, 1.7f, xc);
+                            ic_cross(xx, xy, 4, 1.6f, xc);
                         }
                     }
                     if (g_q_drag >= 0 && g_q_drag_view == 0 && g_q_target >= 0 && g_q_target >= g_queue_scroll && g_q_target < g_queue_scroll + dl.visible) {
                         float ly = (float)(dl.listTop + (g_q_target - g_queue_scroll) * dRowH);
-                        DrawRectangleRounded((Rectangle){ dCard.x + 6, ly - 1, dCard.width - 12, 2 }, 1, 4, g_accent);
+                        rr((Rectangle){ dCard.x + 6, ly - 1, dCard.width - 12, 2 }, 1, g_accent);
                     }
                     if (dTotal > dl.visible) {
                         float tH = (float)(dl.visible * dRowH);
-                        DrawRectangleRounded((Rectangle){ dCard.x + dCard.width - 5, (float)dl.listTop + tH * g_queue_scroll / dTotal, 3, tH * dl.visible / dTotal }, 1, 4, alpha(g_accent, 120));
+                        rr((Rectangle){ dCard.x + dCard.width - 5, (float)dl.listTop + tH * g_queue_scroll / dTotal, 3, tH * dl.visible / dTotal }, 1, alpha(g_accent, 120));
                     }
                     if (qcount == 0 || dTotal == 0) {
                         const char *e = (qcount == 0) ? "Drop or open songs" : "No matches";
-                        Vector2 ew = MeasureTextEx(fMeta, e, 15, 0.3f);
-                        DrawTextEx(fMeta, e, (Vector2){ dCard.x + (dCard.width - ew.x) / 2, dCard.y + dCard.height / 2 - 8 }, 15, 0.3f, alpha(MUT, 130));
+                        Vector2 ew = gx_measure(fMeta, e, 15, 0.3f);
+                        gx_text(fMeta, e, (Vector2){ dCard.x + (dCard.width - ew.x) / 2, dCard.y + dCard.height / 2 - 8 }, 15, 0.3f, alpha(MUT, 130));
                     }
                 } else if (g_drawer_view == 2) {
                     int qpos = playlist_queue_pos(&g_pl);
@@ -1300,32 +1304,31 @@ int main(int argc, char **argv) {
                         bool hov = CheckCollisionPointRec(dmp, (Rectangle){ dCard.x, ry, dCard.width, (float)dRowH });
                         bool isDrag = (g_q_drag_view == 2 && pos == g_q_drag);
                         Rectangle row = { dCard.x + 6, ry, dCard.width - 12, (float)dRowH - 4 };
-                        if (isCur)        DrawRectangleRounded(row, 0.35f, 6, alpha(g_accent, 32));
-                        else if (isDrag)  DrawRectangleRounded(row, 0.35f, 6, (Color){ 255, 255, 255, 22 });
-                        else if (hov)     DrawRectangleRounded(row, 0.35f, 6, (Color){ 255, 255, 255, 12 });
+                        if (isCur)        rr(row, 0.35f, alpha(g_accent, 32));
+                        else if (isDrag)  rr(row, 0.35f, (Color){ 255, 255, 255, 22 });
+                        else if (hov)     rr(row, 0.35f, (Color){ 255, 255, 255, 12 });
                         char num[16]; snprintf(num, sizeof(num), "%d", pos + 1);
-                        DrawTextEx(fSmall, num, (Vector2){ dCard.x + 14, ry + 9 }, 13, 1.0f, isCur ? g_accent : alpha(MUT, past ? 90 : 140));
+                        gx_text(fSmall, num, (Vector2){ dCard.x + 14, ry + 9 }, 13, 1.0f, isCur ? g_accent : alpha(MUT, past ? 90 : 140));
                         char nm[256]; row_display_name(g_pl.paths[idx], nm, sizeof(nm));
-                        draw_fit(fMeta, nm, (Vector2){ dCard.x + 40, ry + 7 }, 15, 0.2f, isCur ? TXT : alpha(TXT, past ? 120 : 205), dCard.width - 80);
+                        draw_fit(fMeta, nm, (Vector2){ nameX, ry + 6 }, 15, 0.2f, isCur ? TXT : alpha(TXT, past ? 120 : 205), dCard.x + dCard.width - 34 - nameX);
                         if ((hov || isDrag) && !isCur) {   // remove × (the playing entry can't be removed)
                             float xx = dCard.x + dCard.width - 17, xy = ry + (dRowH - 4) / 2.0f;
                             Color xc = alpha(TXT, 210);
-                            DrawLineEx((Vector2){ xx - 5, xy - 5 }, (Vector2){ xx + 5, xy + 5 }, 1.7f, xc);
-                            DrawLineEx((Vector2){ xx + 5, xy - 5 }, (Vector2){ xx - 5, xy + 5 }, 1.7f, xc);
+                            ic_cross(xx, xy, 4, 1.6f, xc);
                         }
                     }
                     if (g_q_drag >= 0 && g_q_drag_view == 2 && g_q_target >= 0 && g_q_target >= g_queue_scroll && g_q_target < g_queue_scroll + dl.visible) {
                         float ly = (float)(dl.listTop + (g_q_target - g_queue_scroll) * dRowH);
-                        DrawRectangleRounded((Rectangle){ dCard.x + 6, ly - 1, dCard.width - 12, 2 }, 1, 4, g_accent);
+                        rr((Rectangle){ dCard.x + 6, ly - 1, dCard.width - 12, 2 }, 1, g_accent);
                     }
                     if (dTotal > dl.visible) {
                         float tH = (float)(dl.visible * dRowH);
-                        DrawRectangleRounded((Rectangle){ dCard.x + dCard.width - 5, (float)dl.listTop + tH * g_queue_scroll / dTotal, 3, tH * dl.visible / dTotal }, 1, 4, alpha(g_accent, 120));
+                        rr((Rectangle){ dCard.x + dCard.width - 5, (float)dl.listTop + tH * g_queue_scroll / dTotal, 3, tH * dl.visible / dTotal }, 1, alpha(g_accent, 120));
                     }
                     if (qcount == 0 || dTotal == 0) {
                         const char *e = (qcount == 0) ? "Queue is empty" : "No matches";
-                        Vector2 ew = MeasureTextEx(fMeta, e, 15, 0.3f);
-                        DrawTextEx(fMeta, e, (Vector2){ dCard.x + (dCard.width - ew.x) / 2, dCard.y + dCard.height / 2 - 8 }, 15, 0.3f, alpha(MUT, 130));
+                        Vector2 ew = gx_measure(fMeta, e, 15, 0.3f);
+                        gx_text(fMeta, e, (Vector2){ dCard.x + (dCard.width - ew.x) / 2, dCard.y + dCard.height / 2 - 8 }, 15, 0.3f, alpha(MUT, 130));
                     }
                 } else {
                     for (int r = 0; r < dl.visible; r++) {
@@ -1334,34 +1337,34 @@ int main(int argc, char **argv) {
                         float ry = (float)(dl.listTop + r * dRowH);
                         bool hov = CheckCollisionPointRec(dmp, (Rectangle){ dCard.x, ry, dCard.width, (float)dRowH });
                         Rectangle row = { dCard.x + 6, ry, dCard.width - 12, (float)dRowH - 4 };
-                        if (hov) DrawRectangleRounded(row, 0.35f, 6, (Color){ 255, 255, 255, 12 });
+                        if (hov) rr(row, 0.35f, (Color){ 255, 255, 255, 12 });
                         bool isOpen = (playlist_name(&g_pl)[0] && strcmp(playlist_name(&g_pl), g_saved_names[idx]) == 0);
-                        DrawCircle((int)(dCard.x + 18), (int)(ry + dRowH / 2.0f - 2), 3, isOpen ? g_accent : alpha(MUT, 170));
+                        gx_circle(dCard.x + 18, ry + dRowH / 2.0f - 2, 3, isOpen ? g_accent : alpha(MUT, 170));
                         draw_fit(fMeta, g_saved_names[idx], (Vector2){ dCard.x + 32, ry + 7 }, 15, 0.2f, isOpen ? g_accent : alpha(TXT, 210), dCard.width - 46);
                     }
                     if (g_saved_count == 0) {
                         const char *e = "No saved playlists";
-                        Vector2 ew = MeasureTextEx(fMeta, e, 15, 0.3f);
-                        DrawTextEx(fMeta, e, (Vector2){ dCard.x + (dCard.width - ew.x) / 2, dCard.y + dCard.height / 2 - 8 }, 15, 0.3f, alpha(MUT, 130));
+                        Vector2 ew = gx_measure(fMeta, e, 15, 0.3f);
+                        gx_text(fMeta, e, (Vector2){ dCard.x + (dCard.width - ew.x) / 2, dCard.y + dCard.height / 2 - 8 }, 15, 0.3f, alpha(MUT, 130));
                     }
                     if (g_saved_count > dl.visible) {
                         float tH = (float)(dl.visible * dRowH);
-                        DrawRectangleRounded((Rectangle){ dCard.x + dCard.width - 5, (float)dl.listTop + tH * g_queue_scroll / g_saved_count, 3, tH * dl.visible / g_saved_count }, 1, 4, alpha(g_accent, 120));
+                        rr((Rectangle){ dCard.x + dCard.width - 5, (float)dl.listTop + tH * g_queue_scroll / g_saved_count, 3, tH * dl.visible / g_saved_count }, 1, alpha(g_accent, 120));
                     }
                 }
             }
             // ---- row context menu (drawn above everything in the drawer) ----
             if (g_ctx_open && !g_naming && !g_confirm_overwrite && g_drawer_view == g_ctx_view) {
                 Rectangle m = ctx_menu_rect(dCard);
-                soft_shadow(m, 0.25f, 8, 120);
-                rrBox(m, 0.25f, (Color){ 30, 27, 21, 255 }, alpha(MUT, 130));
+                soft_shadow(m, 10, 20, 130);
+                gx_rrect_box(m, 10, MENUBG, 1.0f, alpha(MUT, 80));
                 const char *items[2]; bool en[2];
                 int n = ctx_menu_items(items, en);
                 for (int i = 0; i < n; i++) {
                     Rectangle ir = ctx_item_rect(m, i);
                     bool hi = en[i] && CheckCollisionPointRec(dmp, ir);
-                    if (hi) DrawRectangleRounded(ir, 0.35f, 6, alpha(g_accent, 36));
-                    DrawTextEx(fSmall, items[i], (Vector2){ ir.x + 12, ir.y + 7 }, 14, 0.2f, en[i] ? (hi ? TXT : alpha(TXT, 215)) : alpha(MUT, 110));
+                    if (hi) rr(ir, 0.35f, alpha(g_accent, 36));
+                    gx_text(fSmall, items[i], (Vector2){ ir.x + 12, ir.y + (ir.height - 14) / 2 - 1 }, 14, 0.2f, en[i] ? (hi ? TXT : alpha(TXT, 215)) : alpha(MUT, 110));
                 }
             }
             rlPopMatrix();
@@ -1369,89 +1372,78 @@ int main(int argc, char **argv) {
 
         // ===================== player =====================
         rlPushMatrix();
-        rlTranslatef((float)playerOffX, 0, 0);
-        DrawRectangleGradientV(0, 0, WW, WH, BG0, BG1);
+        rlTranslatef(playerShift, 0, 0);
+        gx_grad_v((Rectangle){ 0, 0, WW, WH }, BG0, BG1);
 
         // ---- art / visualizer ----
         if (g_show_eq) {
-            rrBox(artR, 0.05f, CARDBG, (Color){ 255, 255, 255, 14 });
+            card(artR);
             bool on = eq && eq_is_enabled(eq);
-            DrawTextEx(fEye, "EQUALIZER", (Vector2){ artR.x + 16, artR.y + 18 }, 12, 3.0f, alpha(g_accent, 205));
-            rrFill(onR, 0.4f, on ? g_accent : TRK);
+            gx_text(fEye, "EQUALIZER", (Vector2){ artR.x + 16, artR.y + 18 }, 12, 3.0f, alpha(g_accent, 205));
+            rr(onR, 1.0f, on ? g_accent : TRK);
             const char *onl = on ? "ON" : "OFF";
-            Vector2 ow = MeasureTextEx(fSmall, onl, 13, 0.5f);
-            DrawTextEx(fSmall, onl, (Vector2){ onR.x + (onR.width - ow.x) / 2, onR.y + 4 }, 13, 0.5f, on ? BG1 : TXT);
-            rrBox(flatR, 0.4f, CARDBG, alpha(MUT, 180));
-            Vector2 fw2 = MeasureTextEx(fSmall, "FLAT", 13, 0.5f);
-            DrawTextEx(fSmall, "FLAT", (Vector2){ flatR.x + (flatR.width - fw2.x) / 2, flatR.y + 4 }, 13, 0.5f, MUT);
+            text_center(fSmall, onl, onR, 13, 0.5f, on ? BG1 : TXT);
+            rrBox(flatR, 1.0f, CARDBG, alpha(MUT, 150));
+            text_center(fSmall, "FLAT", flatR, 13, 0.5f, MUT);
             // preset selector — the name is derived from the gains, so dragging
             // a band drops it back to "Custom" with no state to keep in sync
             int pcur = eq ? eq_preset_match(eq) : -1;
             const char *pname = (pcur >= 0) ? eq_preset_name(pcur) : "Custom";
             bool phov = CheckCollisionPointRec(mp, presetR);
-            rrBox(presetR, 0.4f, CARDBG, phov ? alpha(TXT, 190) : alpha(MUT, 150));
-            DrawTextEx(fSmall, "\xe2\x80\xb9", (Vector2){ presetR.x + 9, presetR.y + 3 }, 14, 0, phov ? TXT : MUT);
-            DrawTextEx(fSmall, "\xe2\x80\xba", (Vector2){ presetR.x + presetR.width - 16, presetR.y + 3 }, 14, 0, phov ? TXT : MUT);
-            Vector2 pw = MeasureTextEx(fSmall, pname, 12, 0.3f);
-            DrawTextEx(fSmall, pname, (Vector2){ presetR.x + (presetR.width - pw.x) / 2, presetR.y + 5 }, 12, 0.3f,
-                       (pcur >= 0) ? g_accent : alpha(TXT, 190));
+            rrBox(presetR, 1.0f, CARDBG, phov ? alpha(TXT, 190) : alpha(MUT, 150));
+            { float cy0 = presetR.y + 11, lx = presetR.x + 13, rx = presetR.x + presetR.width - 13; Color cc = phov ? TXT : MUT;
+              gx_line_round((Vector2){ lx + 2, cy0 - 4 }, (Vector2){ lx - 2, cy0 }, 1.5f, cc); gx_line_round((Vector2){ lx - 2, cy0 }, (Vector2){ lx + 2, cy0 + 4 }, 1.5f, cc);
+              gx_line_round((Vector2){ rx - 2, cy0 - 4 }, (Vector2){ rx + 2, cy0 }, 1.5f, cc); gx_line_round((Vector2){ rx + 2, cy0 }, (Vector2){ rx - 2, cy0 + 4 }, 1.5f, cc); }
+            text_center(fSmall, pname, presetR, 12, 0.3f, (pcur >= 0) ? g_accent : alpha(TXT, 190));
             int midY = (eqTop + eqBot) / 2;
             for (int b = 0; b < EQ_BANDS; b++) {
                 float cx = artR.x + eqSp * b + eqSp / 2;
-                DrawRectangleRounded((Rectangle){ cx - 2.5f, (float)eqTop, 5, (float)(eqBot - eqTop) }, 1, 6, TRK);
-                DrawRectangle((int)(cx - 7), midY, 14, 1, alpha(MUT, 110));
+                rr((Rectangle){ cx - 2.5f, (float)eqTop, 5, (float)(eqBot - eqTop) }, 1, TRK);
+                gx_rect((Rectangle){ cx - 8, midY, 16, 1 }, alpha(MUT, 110));
                 float g = eq ? eq_get_gain(eq, b) : 0;
-                int ty = eqTop + (int)((1 - (g + 12) / 24) * (eqBot - eqTop));
+                float ty = eqTop + (1 - (g + 12) / 24) * (eqBot - eqTop);
                 Color fc = on ? g_accent : alpha(g_accent, 110);
-                if (ty < midY) DrawRectangleRounded((Rectangle){ cx - 2.5f, (float)ty, 5, (float)(midY - ty) }, 1, 4, fc);
-                else           DrawRectangleRounded((Rectangle){ cx - 2.5f, (float)midY, 5, (float)(ty - midY) }, 1, 4, fc);
-                DrawRectangleRounded((Rectangle){ cx - 9, (float)ty - 3, 18, 6 }, 0.6f, 6, g_eq_drag == b ? WHITE : TXT);
+                if (ty < midY) rr((Rectangle){ cx - 2.5f, (float)ty, 5, (float)(midY - ty) }, 1, fc);
+                else           rr((Rectangle){ cx - 2.5f, (float)midY, 5, (float)(ty - midY) }, 1, fc);
+                gx_circle(cx, ty, g_eq_drag == b ? 8 : 7, g_eq_drag == b ? WHITE : TXT);
                 char fl[8]; float fq = eq ? eq_get_frequency(eq, b) : 0;
                 if (fq >= 1000) snprintf(fl, sizeof(fl), "%dK", (int)(fq / 1000)); else snprintf(fl, sizeof(fl), "%d", (int)fq);
-                Vector2 flv = MeasureTextEx(fEye, fl, 11, 0.5f);
-                DrawTextEx(fEye, fl, (Vector2){ cx - flv.x / 2, (float)eqBot + 8 }, 11, 0.5f, alpha(TXT, 170));
+                Vector2 flv = gx_measure(fEye, fl, 11, 0.5f);
+                gx_text(fEye, fl, (Vector2){ cx - flv.x / 2, (float)eqBot + 8 }, 11, 0.5f, alpha(TXT, 170));
                 if (g_eq_drag == b) {
                     char db[8]; snprintf(db, sizeof(db), "%+d", (int)(g + (g >= 0 ? 0.5f : -0.5f)));
-                    Vector2 dv = MeasureTextEx(fEye, db, 11, 0);
-                    DrawTextEx(fEye, db, (Vector2){ cx - dv.x / 2, (float)eqTop - 16 }, 11, 0, g_accent);
+                    Vector2 dv = gx_measure(fEye, db, 11, 0);
+                    gx_text(fEye, db, (Vector2){ cx - dv.x / 2, (float)eqTop - 16 }, 11, 0, g_accent);
                 }
             }
         } else if (g_show_settings) {
-            rrBox(artR, 0.05f, CARDBG, (Color){ 255, 255, 255, 14 });
-            DrawTextEx(fEye, "SETTINGS", (Vector2){ artR.x + 16, artR.y + 16 }, 12, 3.0f, alpha(g_accent, 205));
+            card(artR);
+            gx_text(fEye, "SETTINGS", (Vector2){ artR.x + 16, artR.y + 16 }, 12, 3.0f, alpha(g_accent, 205));
             const char *labels[9] = { "Always on top", "Shuffle", "Repeat", "Playlist side", "Prev button", "Mute",
                                       "Hisashi menubar", "Output device", "Sleep timer" };
             bool st[9] = { g_aot, playlist_shuffle(&g_pl), playlist_loop(&g_pl), false, false, g_audio ? audio_get_volume(g_audio) <= 0.001f : false,
                            g_hisashi_menubar, false, false };
-            int ry0 = (int)artR.y + 46, rowH = 26;   // 9 rows must clear the DATA FOLDER block at +286
+            int ry0 = (int)artR.y + 42, rowH = 26;   // 9 rows must clear the DATA FOLDER block at +286
             for (int i = 0; i < 9; i++) {
                 float ry = (float)(ry0 + i * rowH);
                 bool hov = CheckCollisionPointRec(mp, (Rectangle){ artR.x, ry, artR.width, (float)rowH });
-                if (hov) DrawRectangleRounded((Rectangle){ artR.x + 6, ry + 1, artR.width - 12, (float)rowH - 2 }, 0.3f, 6, (Color){ 255, 255, 255, 10 });
-                DrawTextEx(fMeta, labels[i], (Vector2){ artR.x + 20, ry + 5 }, 16, 0.3f, TXT);
-                float tx = artR.x + artR.width - 66, ty = ry + (rowH - 22) / 2.0f;
+                if (hov) rr((Rectangle){ artR.x + 6, ry + 1, artR.width - 12, (float)rowH - 2 }, 0.3f, (Color){ 255, 255, 255, 10 });
+                gx_text(fMeta, labels[i], (Vector2){ artR.x + 20, ry + 5 }, 16, 0.3f, TXT);
+                float right = artR.x + artR.width - 20, ty = ry + (rowH - 22) / 2.0f;
                 if (i == 2) {  // repeat: 3-state pill (Off / One / All)
                     const char *rm[3] = { "Off", "One", "All" };
-                    bool ron = g_repeat != 0;
-                    rrBox((Rectangle){ tx, ty, 46, 22 }, 0.5f, ron ? alpha(g_accent, 55) : TRK, ron ? g_accent : alpha(MUT, 120));
-                    Vector2 mw = MeasureTextEx(fSmall, rm[g_repeat], 13, 0.3f);
-                    DrawTextEx(fSmall, rm[g_repeat], (Vector2){ tx + (46 - mw.x) / 2, ty + 4 }, 13, 0.3f, ron ? g_accent : MUT);
+                    draw_pill(right, ty, rm[g_repeat], g_repeat != 0, g_accent);
                 } else if (i == 3) {  // playlist side: Left / Right pill
-                    const char *sd = (g_side == 1) ? "Left" : "Right";
-                    rrBox((Rectangle){ tx, ty, 46, 22 }, 0.5f, alpha(g_accent, 55), g_accent);
-                    Vector2 mw = MeasureTextEx(fSmall, sd, 13, 0.3f);
-                    DrawTextEx(fSmall, sd, (Vector2){ tx + (46 - mw.x) / 2, ty + 4 }, 13, 0.3f, g_accent);
+                    draw_pill(right, ty, (g_side == 1) ? "Left" : "Right", true, g_accent);
                 } else if (i == 4) {  // prev button: Smart / Direct pill
-                    const char *pm = (g_prev_mode == 0) ? "Smart" : "Direct";
-                    float pw2 = 56, px = artR.x + artR.width - 20 - pw2;
-                    rrBox((Rectangle){ px, ty, pw2, 22 }, 0.5f, alpha(g_accent, 55), g_accent);
-                    Vector2 mw = MeasureTextEx(fSmall, pm, 13, 0.3f);
-                    DrawTextEx(fSmall, pm, (Vector2){ px + (pw2 - mw.x) / 2, ty + 4 }, 13, 0.3f, g_accent);
+                    draw_pill(right, ty, (g_prev_mode == 0) ? "Smart" : "Direct", true, g_accent);
                 } else if (i == 7) {  // output device: the name in use; the row opens the list
                     const char *dn = g_dev_name[0] ? g_dev_name : "System default";
-                    float dx = artR.x + 148;
-                    draw_fit(fSmall, dn, (Vector2){ dx, ry + 6 }, 13, 0.2f, g_dev_name[0] ? alpha(g_accent, 230) : alpha(MUT, 205),
-                             artR.x + artR.width - 20 - dx);
+                    float dx = artR.x + 136, room = right - 12 - dx;
+                    float dwid = gx_measure(fSmall, dn, 13, 0.2f).x; if (dwid > room) dwid = room;
+                    draw_fit(fSmall, dn, (Vector2){ right - 12 - dwid, ry + 6 }, 13, 0.2f, g_dev_name[0] ? alpha(g_accent, 230) : alpha(MUT, 205), room);
+                    gx_line_round((Vector2){ right - 5, ry + rowH / 2.0f - 4 }, (Vector2){ right - 1, ry + rowH / 2.0f }, 1.5f, alpha(MUT, 200));   // chevron: opens a list
+                    gx_line_round((Vector2){ right - 1, ry + rowH / 2.0f }, (Vector2){ right - 5, ry + rowH / 2.0f + 4 }, 1.5f, alpha(MUT, 200));
                 } else if (i == 8) {  // sleep timer: Off / the minutes, then a live countdown
                     char sl[16];
                     bool son = g_sleep_step > 0;
@@ -1459,31 +1451,27 @@ int main(int argc, char **argv) {
                         int left = (int)(g_sleep_at - GetTime()); if (left < 0) left = 0;
                         snprintf(sl, sizeof(sl), "%d:%02d", left / 60, left % 60);
                     } else snprintf(sl, sizeof(sl), "Off");
-                    rrBox((Rectangle){ tx, ty, 46, 22 }, 0.5f, son ? alpha(g_accent, 55) : TRK, son ? g_accent : alpha(MUT, 120));
-                    Vector2 mw = MeasureTextEx(fSmall, sl, 13, 0.3f);
-                    DrawTextEx(fSmall, sl, (Vector2){ tx + (46 - mw.x) / 2, ty + 4 }, 13, 0.3f, son ? g_accent : MUT);
-                } else {
-                    rrFill((Rectangle){ tx, ty, 46, 22 }, 1, st[i] ? g_accent : TRK);
-                    float kx = st[i] ? tx + 46 - 12 : tx + 12;
-                    DrawCircle((int)kx, (int)(ty + 11), 8, st[i] ? BG1 : alpha(TXT, 210));
-                }
+                    draw_pill(right, ty, sl, son, g_accent);
+                } else draw_toggle(right - 40, ty, st[i], g_accent);
             }
             // data folder (config + saved playlists) + reveal button
-            DrawTextEx(fEye, "DATA FOLDER", (Vector2){ artR.x + 20, artR.y + 286 }, 11, 2.0f, alpha(g_accent, 190));
-            draw_fit(fSmall, dataDir, (Vector2){ artR.x + 20, artR.y + 302 }, 13, 0.2f, alpha(MUT, 205), artR.width - 40);
-            Rectangle foldBtn = { artR.x + 20, artR.y + 318, 130, 24 };
+            gx_rect((Rectangle){ artR.x + 20, artR.y + 284, artR.width - 40, 1 }, (Color){ 255, 255, 255, 14 });
+            gx_text(fEye, "DATA FOLDER", (Vector2){ artR.x + 20, artR.y + 294 }, 11, 2.0f, alpha(g_accent, 190));
+            draw_fit(fSmall, dataDir, (Vector2){ artR.x + 20, artR.y + 309 }, 13, 0.2f, alpha(MUT, 205), artR.width - 40);
+            Rectangle foldBtn = { artR.x + 20, artR.y + 330, 124, 26 };
             bool hf = CheckCollisionPointRec(mp, foldBtn);
             rrBox(foldBtn, 0.4f, CARDBG, hf ? alpha(TXT, 220) : alpha(MUT, 150));
-            Vector2 fw3 = MeasureTextEx(fSmall, "Open folder", 13, 0.3f);
-            DrawTextEx(fSmall, "Open folder", (Vector2){ foldBtn.x + (foldBtn.width - fw3.x) / 2, foldBtn.y + 5 }, 13, 0.3f, hf ? TXT : MUT);
-            DrawTextEx(fSmall, "Playlists live here", (Vector2){ foldBtn.x + foldBtn.width + 12, foldBtn.y + 5 }, 12, 0.2f, alpha(MUT, 130));
-            DrawTextEx(fSmall, "Timp v" TIMP_VERSION "  \xc2\xb7  raylib edition", (Vector2){ artR.x + 20, artR.y + artR.height - 48 }, 13, 0.3f, alpha(TXT, 200));
-            DrawTextEx(fEye, "SPACE PLAY   Q QUEUE   E EQ   G SETTINGS", (Vector2){ artR.x + 20, artR.y + artR.height - 30 }, 10, 1.0f, alpha(MUT, 160));
+            text_center(fSmall, "Open folder", foldBtn, 13, 0.3f, hf ? TXT : MUT);
+            gx_text(fSmall, "Playlists live here", (Vector2){ foldBtn.x + foldBtn.width + 12, foldBtn.y + 6 }, 12, 0.2f, alpha(MUT, 130));
+            { const char *ver = "v" TIMP_VERSION;   // version rides in the header, out of the way
+              Vector2 vw = gx_measure(fSmall, ver, 12, 0.5f);
+              gx_text(fSmall, ver, (Vector2){ artR.x + artR.width - 20 - vw.x, artR.y + 16 }, 12, 0.5f, alpha(MUT, 170)); }
+            gx_text(fEye, "SPACE PLAY   Q QUEUE   E EQ   G SETTINGS", (Vector2){ artR.x + 20, artR.y + artR.height - 26 }, 10, 1.0f, alpha(MUT, 150));
 
             // output-device list, over the rows it was opened from
             if (g_dev_open) {
-                rrBox(artR, 0.05f, CARDBG, (Color){ 255, 255, 255, 14 });
-                DrawTextEx(fEye, "OUTPUT DEVICE", (Vector2){ artR.x + 16, artR.y + 16 }, 12, 3.0f, alpha(g_accent, 205));
+                card(artR);
+                gx_text(fEye, "OUTPUT DEVICE", (Vector2){ artR.x + 16, artR.y + 16 }, 12, 3.0f, alpha(g_accent, 205));
                 int dtop = (int)artR.y + 50, dRowH = 26, vis = dev_visible(), nrows = dev_rows();
                 for (int i = 0; i < vis && i + g_dev_scroll < nrows; i++) {
                     int idx = i + g_dev_scroll;                       // 0 = system default
@@ -1492,21 +1480,21 @@ int main(int argc, char **argv) {
                     float ry = (float)(dtop + i * dRowH);
                     bool cur = (idx == 0) ? (g_dev_name[0] == 0) : (g_dev_name[0] && !strcmp(g_dev_name, nm));
                     bool hov = CheckCollisionPointRec(mp, (Rectangle){ artR.x, ry, artR.width, (float)dRowH });
-                    if (hov) DrawRectangleRounded((Rectangle){ artR.x + 6, ry + 1, artR.width - 12, (float)dRowH - 2 }, 0.3f, 6, (Color){ 255, 255, 255, 10 });
-                    if (cur) DrawCircle((int)(artR.x + 26), (int)(ry + 13), 3, g_accent);
+                    if (hov) rr((Rectangle){ artR.x + 6, ry + 1, artR.width - 12, (float)dRowH - 2 }, 0.3f, (Color){ 255, 255, 255, 10 });
+                    if (cur) gx_circle(artR.x + 26, ry + 13, 3, g_accent);
                     draw_fit(fMeta, nm, (Vector2){ artR.x + 38, ry + 5 }, 15, 0.2f, cur ? g_accent : alpha(TXT, 215), artR.width - 58);
                 }
                 if (nrows > vis)
-                    DrawTextEx(fEye, "SCROLL FOR MORE", (Vector2){ artR.x + 20, artR.y + artR.height - 48 }, 10, 1.0f, alpha(MUT, 130));
-                DrawTextEx(fEye, "CLICK TO SELECT   ESC TO CLOSE", (Vector2){ artR.x + 20, artR.y + artR.height - 30 }, 10, 1.0f, alpha(MUT, 160));
+                    gx_text(fEye, "SCROLL FOR MORE", (Vector2){ artR.x + 20, artR.y + artR.height - 48 }, 10, 1.0f, alpha(MUT, 130));
+                gx_text(fEye, "CLICK TO SELECT   ESC TO CLOSE", (Vector2){ artR.x + 20, artR.y + artR.height - 30 }, 10, 1.0f, alpha(MUT, 160));
             }
         } else if (g_show_lyrics) {
-            rrBox(artR, 0.05f, CARDBG, (Color){ 255, 255, 255, 14 });
-            DrawTextEx(fEye, "LYRICS", (Vector2){ artR.x + 16, artR.y + 18 }, 12, 3.0f, alpha(g_accent, 205));
+            card(artR);
+            gx_text(fEye, "LYRICS", (Vector2){ artR.x + 16, artR.y + 18 }, 12, 3.0f, alpha(g_accent, 205));
             if (g_lyrics.count == 0) {
                 const char *msg = g_lyrics_fetching ? "Searching lyrics…" : "No lyrics found";
-                Vector2 mw = MeasureTextEx(fMeta, msg, 16, 0.3f);
-                DrawTextEx(fMeta, msg, (Vector2){ artR.x + (artR.width - mw.x) / 2, artR.y + artR.height / 2 - 10 }, 16, 0.3f, alpha(MUT, 150));
+                Vector2 mw = gx_measure(fMeta, msg, 16, 0.3f);
+                gx_text(fMeta, msg, (Vector2){ artR.x + (artR.width - mw.x) / 2, artR.y + artR.height / 2 - 10 }, 16, 0.3f, alpha(MUT, 150));
             } else if (g_lyrics.synced) {
                 double lp = g_audio ? audio_position_seconds(g_audio) : 0;
                 int active = lyrics_active(&g_lyrics, lp);
@@ -1518,8 +1506,8 @@ int main(int argc, char **argv) {
                     bool act = (i == active);
                     Color c = act ? TXT : alpha(MUT, 120);
                     float sz = act ? 17 : 15;
-                    Vector2 tw = MeasureTextEx(fMeta, g_lyrics.lines[i].text, sz, 0.2f);
-                    if (tw.x <= artR.width - 24) DrawTextEx(fMeta, g_lyrics.lines[i].text, (Vector2){ artR.x + (artR.width - tw.x) / 2, yy }, sz, 0.2f, c);
+                    Vector2 tw = gx_measure(fMeta, g_lyrics.lines[i].text, sz, 0.2f);
+                    if (tw.x <= artR.width - 24) gx_text(fMeta, g_lyrics.lines[i].text, (Vector2){ artR.x + (artR.width - tw.x) / 2, yy }, sz, 0.2f, c);
                     else draw_fit(fMeta, g_lyrics.lines[i].text, (Vector2){ artR.x + 12, yy }, sz, 0.2f, c, artR.width - 24);
                 }
             } else {
@@ -1532,22 +1520,33 @@ int main(int argc, char **argv) {
                 }
             }
         } else if (g_art_mode == 0) {
-            soft_shadow(artR, 0.08f, 10, 150);
-            if (g_has_cover) DrawTexturePro(g_cover, (Rectangle){ 0, 0, (float)g_cover.width, (float)g_cover.height }, artR, (Vector2){ 0, 0 }, 0, WHITE);
-            else DrawRectangleRounded(artR, 0.06f, 12, TRK);
-            DrawRoundedBorder(artR, 0.06f, 12, alpha((Color){ 255, 255, 255, 255 }, (unsigned char)(16 + 40 * g_hv[HV_ART])));
+            soft_shadow(artR, CARD_R, 26, 130);
+            if (g_has_cover) gx_rrect_tex(g_cover, (Rectangle){ 0, 0, (float)g_cover.width, (float)g_cover.height }, artR, CARD_R, WHITE);
+            else {   // nothing loaded: a quiet placeholder instead of a blank slab
+                gx_rrect(artR, CARD_R, CARDBG);
+                float nx = artR.x + artR.width / 2, ny = artR.y + artR.height / 2 - 14;
+                Color nc = alpha(MUT, 120);
+                gx_circle(nx - 12, ny + 26, 13, nc);
+                gx_rrect((Rectangle){ nx - 3, ny - 34, 5, 62 }, 2, nc);
+                gx_line_round((Vector2){ nx, ny - 32 }, (Vector2){ nx + 24, ny - 22 }, 6, nc);
+                const char *h1 = "Drop music here", *h2 = "or press O to open files";
+                Vector2 w1 = gx_measure(fMeta, h1, 16, 0.3f), w2 = gx_measure(fSmall, h2, 13, 0.3f);
+                gx_text(fMeta, h1, (Vector2){ nx - w1.x / 2, ny + 64 }, 16, 0.3f, alpha(TXT, 200));
+                gx_text(fSmall, h2, (Vector2){ nx - w2.x / 2, ny + 88 }, 13, 0.3f, alpha(MUT, 170));
+            }
+            gx_rrect_line(artR, CARD_R, 1.0f, alpha((Color){ 255, 255, 255, 255 }, (unsigned char)(16 + 40 * g_hv[HV_ART])));
         } else {
-            DrawRectangleRounded(artR, 0.06f, 12, (Color){ 16, 14, 10, 255 });
-            Rectangle vz = { artR.x + 14, artR.y + 14, artR.width - 28, artR.height - 28 };
+            gx_rrect(artR, CARD_R, VIZBG);
+            Rectangle vz = { artR.x + 25, artR.y + 25, artR.width - 50, artR.height - 50 };   // 350px: a whole 7px pitch for 50 bars
             if (g_art_mode == 1) {  // big bars
                 float bw = vz.width / NBARS;
                 for (int i = 0; i < NBARS; i++) {
                     float h = g_bars[i]; if (h > 1) h = 1;
                     float bh = h * vz.height * 0.92f;
-                    float x = vz.x + i * bw;
-                    DrawRectangleGradientV((int)x, (int)(vz.y + vz.height - bh), (int)bw - 2, (int)bh, alpha(g_accent, 240), alpha(g_accent, 30));
+                    float x = vz.x + 1 + i * bw;
+                    gx_grad_v((Rectangle){ x, vz.y + vz.height - bh, bw - 2, bh }, alpha(g_accent, 240), alpha(g_accent, 30));
                     float pk = g_peaks[i] > 1 ? 1 : g_peaks[i];
-                    DrawRectangle((int)x, (int)(vz.y + vz.height - pk * vz.height * 0.92f) - 2, (int)bw - 2, 2, alpha((Color){ 255, 245, 220, 255 }, 200));
+                    gx_rect((Rectangle){ x, roundf(vz.y + vz.height - pk * vz.height * 0.92f) - 2, bw - 2, 2 }, alpha(PEAK, pk > 0.02f ? 200 : 0));
                 }
             } else {  // waveform
                 float cyf = vz.y + vz.height / 2;
@@ -1555,84 +1554,91 @@ int main(int argc, char **argv) {
                 for (int x = 0; x <= (int)vz.width; x += 2) {
                     float s = samp[x * 512 / (int)vz.width]; if (s > 1) s = 1; if (s < -1) s = -1;
                     Vector2 cur = { vz.x + x, cyf - s * vz.height * 0.45f };
-                    if (x > 0) DrawLineEx(prev, cur, 2.0f, g_accent);
+                    if (x > 0) gx_line_round(prev, cur, 2.0f, g_accent);
                     prev = cur;
                 }
             }
-            DrawRoundedBorder(artR, 0.06f, 12, alpha((Color){ 255, 255, 255, 255 }, (unsigned char)(16 + 40 * g_hv[HV_ART])));
+            gx_rrect_line(artR, CARD_R, 1.0f, alpha((Color){ 255, 255, 255, 255 }, (unsigned char)(16 + 40 * g_hv[HV_ART])));
         }
 
         // ---- top bar buttons (with hover brighten) ----
         Color cClose = clerp(MUT, TXT, g_hv[HV_CLOSE]), cMin = clerp(MUT, TXT, g_hv[HV_MIN]);
-        DrawLineEx((Vector2){ closeR.x + 5, closeR.y + 6 }, (Vector2){ closeR.x + 16, closeR.y + 17 }, 1.6f, cClose);
-        DrawLineEx((Vector2){ closeR.x + 16, closeR.y + 6 }, (Vector2){ closeR.x + 5, closeR.y + 17 }, 1.6f, cClose);
-        DrawLineEx((Vector2){ minR.x + 5, minR.y + 13 }, (Vector2){ minR.x + 16, minR.y + 13 }, 1.6f, cMin);
+        { Rectangle tb[7] = { openR, queueR, eqR, setR, lyrR, minR, closeR };   // hover plates
+          int hvI[7] = { HV_OPEN, HV_QUEUE, HV_EQ, HV_SET, HV_LYR, HV_MIN, HV_CLOSE };
+          for (int i = 0; i < 7; i++) {
+              if (g_hv[hvI[i]] < 0.02f) continue;
+              Color pc = (i == 6) ? (Color){ 232, 72, 72, (unsigned char)(200 * g_hv[hvI[i]]) } : (Color){ 255, 255, 255, (unsigned char)(20 * g_hv[hvI[i]]) };
+              gx_rrect((Rectangle){ tb[i].x - 2, tb[i].y - 3, tb[i].width + 4, tb[i].height + 6 }, 7, pc);
+          } }
+        cClose = clerp(MUT, WHITE, g_hv[HV_CLOSE]);
+        ic_cross(closeR.x + 11, closeR.y + 11, 5, 1.6f, cClose);
+        gx_line_round((Vector2){ minR.x + 6, minR.y + 11 }, (Vector2){ minR.x + 16, minR.y + 11 }, 1.6f, cMin);
         Color cOpen = clerp(MUT, TXT, g_hv[HV_OPEN]);
-        DrawRing((Vector2){ openR.x + 12, openR.y + 11 }, 7.5f, 9.0f, 0, 360, 30, cOpen);
-        DrawLineEx((Vector2){ openR.x + 12, openR.y + 7 }, (Vector2){ openR.x + 12, openR.y + 15 }, 1.7f, cOpen);
-        DrawLineEx((Vector2){ openR.x + 8, openR.y + 11 }, (Vector2){ openR.x + 16, openR.y + 11 }, 1.7f, cOpen);
+        gx_arc(openR.x + 12, openR.y + 11, 7.5f, 9.0f, 0, 360, cOpen);
+        gx_line_round((Vector2){ openR.x + 12, openR.y + 7 }, (Vector2){ openR.x + 12, openR.y + 15 }, 1.7f, cOpen);
+        gx_line_round((Vector2){ openR.x + 8, openR.y + 11 }, (Vector2){ openR.x + 16, openR.y + 11 }, 1.7f, cOpen);
         Color cQ = g_show_queue ? g_accent : clerp(MUT, TXT, g_hv[HV_QUEUE]);
-        for (int i = 0; i < 3; i++) DrawLineEx((Vector2){ queueR.x + 4, queueR.y + 6 + i * 5 }, (Vector2){ queueR.x + 20, queueR.y + 6 + i * 5 }, 1.7f, cQ);
+        for (int i = 0; i < 3; i++) gx_line_round((Vector2){ queueR.x + 4, queueR.y + 6 + i * 5 }, (Vector2){ queueR.x + 20, queueR.y + 6 + i * 5 }, 1.7f, cQ);
         // EQ button — little faders with knobs
         Color cE = g_show_eq ? g_accent : clerp(MUT, TXT, g_hv[HV_EQ]);
         for (int i = 0; i < 3; i++) {
             float bx = eqR.x + 5 + i * 8;
-            DrawLineEx((Vector2){ bx, eqR.y + 4 }, (Vector2){ bx, eqR.y + 18 }, 1.7f, alpha(cE, 150));
-            DrawCircle((int)bx, (int)(eqR.y + (i == 1 ? 8 : 14)), 2.2f, cE);
+            gx_line_round((Vector2){ bx, eqR.y + 4 }, (Vector2){ bx, eqR.y + 18 }, 1.7f, alpha(cE, 150));
+            gx_circle(bx, eqR.y + (i == 1 ? 8 : 14), 2.2f, cE);
         }
         // settings gear
         Color cS = g_show_settings ? g_accent : clerp(MUT, TXT, g_hv[HV_SET]);
         Vector2 gc = { setR.x + 12, setR.y + 11 };
         for (int k = 0; k < 8; k++) {
             float a = k * (PI / 4.0f);
-            DrawLineEx((Vector2){ gc.x + cosf(a) * 6, gc.y + sinf(a) * 6 }, (Vector2){ gc.x + cosf(a) * 9, gc.y + sinf(a) * 9 }, 2.0f, cS);
+            gx_line((Vector2){ gc.x + cosf(a) * 5.5f, gc.y + sinf(a) * 5.5f }, (Vector2){ gc.x + cosf(a) * 9, gc.y + sinf(a) * 9 }, 2.6f, cS);
         }
-        DrawRing(gc, 3.5f, 6.0f, 0, 360, 24, cS);
+        gx_arc(gc.x, gc.y, 3.5f, 6.0f, 0, 360, cS);
         // lyrics button — music note
         Color cL = g_show_lyrics ? g_accent : clerp(MUT, TXT, g_hv[HV_LYR]);
-        DrawCircle((int)(lyrR.x + 8), (int)(lyrR.y + 16), 3, cL);
-        DrawLineEx((Vector2){ lyrR.x + 10.5f, lyrR.y + 16 }, (Vector2){ lyrR.x + 10.5f, lyrR.y + 5 }, 1.8f, cL);
-        DrawLineEx((Vector2){ lyrR.x + 10.5f, lyrR.y + 5 }, (Vector2){ lyrR.x + 17, lyrR.y + 7 }, 1.8f, cL);
+        gx_circle(lyrR.x + 8, lyrR.y + 16, 3, cL);
+        gx_line_round((Vector2){ lyrR.x + 10.5f, lyrR.y + 16 }, (Vector2){ lyrR.x + 10.5f, lyrR.y + 5 }, 1.8f, cL);
+        gx_line_round((Vector2){ lyrR.x + 10.5f, lyrR.y + 5 }, (Vector2){ lyrR.x + 17, lyrR.y + 7 }, 1.8f, cL);
         // centered wordmark
-        Vector2 wmw = MeasureTextEx(fEye, "TIMP", 13, 5.0f);
-        DrawTextEx(fEye, "TIMP", (Vector2){ (WW - wmw.x) / 2, 14 }, 13, 5.0f, alpha(MUT, 190));
+        Vector2 wmw = gx_measure(fEye, "TIMP", 13, 5.0f);
+        gx_text(fEye, "TIMP", (Vector2){ (WW - wmw.x + 5) / 2, 16 }, 13, 5.0f, alpha(MUT, 190));
 
         // ---- info ----
-        if (loaded) DrawTextEx(fEye, playing ? "NOW PLAYING" : "PAUSED", (Vector2){ PAD, (float)infoY }, 12, 3.0f, alpha(g_accent, 205));
+        if (loaded) gx_text(fEye, playing ? "NOW PLAYING" : "PAUSED", (Vector2){ PAD, (float)infoY }, 12, 3.0f, alpha(g_accent, 205));
         draw_fit(fTitle, g_title, (Vector2){ PAD, (float)titleY }, 30, 0.3f, TXT, WW - 2 * PAD);
-        DrawTextEx(fMeta, g_meta[0] ? g_meta : "Unknown Artist", (Vector2){ PAD, (float)metaY }, 16, 0.3f, g_meta[0] ? MUT : alpha(MUT, 150));
-        if (g_fmt[0]) { Vector2 fw = MeasureTextEx(fSmall, g_fmt, 14, 1.0f); DrawTextEx(fSmall, g_fmt, (Vector2){ WW - PAD - fw.x, (float)metaY + 1 }, 14, 1.0f, alpha(g_accent, 220)); }
+        if (loaded || g_meta[0]) gx_text(fMeta, g_meta[0] ? g_meta : "Unknown Artist", (Vector2){ PAD, (float)metaY }, 16, 0.3f, g_meta[0] ? MUT : alpha(MUT, 150));
+        if (g_fmt[0]) { Vector2 fw = gx_measure(fSmall, g_fmt, 14, 1.0f); gx_text(fSmall, g_fmt, (Vector2){ WW - PAD - fw.x, (float)metaY + 1 }, 14, 1.0f, alpha(g_accent, 220)); }
 
         // ---- mini spectrum ----
         {
             float bw = (float)(WW - 2 * PAD) / NBARS;
             for (int i = 0; i < NBARS; i++) {
                 float h = g_bars[i]; if (h > 1) h = 1;
-                int bh = (int)(specH * h), bx = (int)(PAD + i * bw), bwi = (int)bw - 2; if (bwi < 1) bwi = 1;
-                if (bh > 0) DrawRectangleGradientV(bx, specY + specH - bh, bwi, bh, alpha(g_accent, 230), alpha(g_accent, 35));
+                float bh = roundf(specH * h), bx = PAD + 1 + i * bw, bwi = bw - 2;
+                if (bh > 0) gx_grad_v((Rectangle){ bx, specY + specH - bh, bwi, bh }, alpha(g_accent, 230), alpha(g_accent, 35));
                 float pk = g_peaks[i] > 1 ? 1 : g_peaks[i];
-                DrawRectangle(bx, specY + specH - (int)(specH * pk) - 1, bwi, 2, alpha((Color){ 255, 245, 220, 255 }, 160));
+                if (pk > 0.02f) gx_rect((Rectangle){ bx, specY + specH - roundf(specH * pk) - 2, bwi, 2 }, alpha(PEAK, 160));
             }
         }
 
         // ---- progress ----
-        DrawRectangleRounded(barRect, 1, 8, TRK);
+        rr(barRect, 1, TRK);
         float len = loaded ? (float)audio_length_seconds(g_audio) : 0, pos = loaded ? (float)audio_position_seconds(g_audio) : 0;
         float t = pos_drag ? scrub_t : ((len > 0) ? pos / len : 0); if (t > 1) t = 1; if (t < 0) t = 0;
         float dispPos = pos_drag ? scrub_t * len : pos;
-        DrawRectangleRounded((Rectangle){ barRect.x, barRect.y, barRect.width * t, 4 }, 1, 8, g_accent);
-        DrawCircle((int)(barRect.x + barRect.width * t), (int)(barRect.y + 2), pos_drag ? 8 : 6, TXT);
+        rr((Rectangle){ barRect.x, barRect.y, barRect.width * t, 4 }, 1, g_accent);
+        gx_circle(barRect.x + barRect.width * t, barRect.y + 2, pos_drag ? 8 : 6, TXT);
         char tl[16], tr[16]; snprintf(tl, sizeof(tl), "%d:%02d", (int)dispPos / 60, (int)dispPos % 60);
-        float rem = len - dispPos; if (rem < 0) rem = 0; snprintf(tr, sizeof(tr), "-%d:%02d", (int)rem / 60, (int)rem % 60);
-        DrawTextEx(fSmall, tl, (Vector2){ PAD, (float)timesY }, 14, 1.0f, MUT);
-        Vector2 rw = MeasureTextEx(fSmall, tr, 14, 1.0f);
-        DrawTextEx(fSmall, tr, (Vector2){ WW - PAD - rw.x, (float)timesY }, 14, 1.0f, MUT);
+        float rem = len - dispPos; if (rem < 0) rem = 0; snprintf(tr, sizeof(tr), "%s%d:%02d", loaded ? "-" : "", (int)rem / 60, (int)rem % 60);
+        gx_text(fSmall, tl, (Vector2){ PAD, (float)timesY }, 14, 1.0f, MUT);
+        Vector2 rw = gx_measure(fSmall, tr, 14, 1.0f);
+        gx_text(fSmall, tr, (Vector2){ WW - PAD - rw.x, (float)timesY }, 14, 1.0f, MUT);
 
         // ---- transport (hover scale + brighten) ----
         float cyf = (float)transY;
         float pr = 30 + 3 * g_hv[HV_PLAY];
-        DrawCircle(mid, (int)cyf, pr + 4, alpha(g_accent, (unsigned char)(40 * g_hv[HV_PLAY])));  // hover glow
-        DrawCircle(mid, (int)cyf, pr, clerp(g_accent, clerp(g_accent, WHITE, 0.25f), g_hv[HV_PLAY]));
+        gx_circle(mid, cyf, pr + 4, alpha(g_accent, (unsigned char)(40 * g_hv[HV_PLAY])));  // hover glow
+        gx_circle(mid, cyf, pr, clerp(g_accent, clerp(g_accent, WHITE, 0.25f), g_hv[HV_PLAY]));
         if (playing) ic_pause(mid, cyf, 12, BG1); else ic_play(mid + 1, cyf, 13, BG1);
         ic_prev(prevR.x + 22, prevR.y + 22, 11 + g_hv[HV_PREV], clerp(alpha(TXT, 210), TXT, g_hv[HV_PREV]));
         ic_next(nextR.x + 22, nextR.y + 22, 11 + g_hv[HV_NEXT], clerp(alpha(TXT, 210), TXT, g_hv[HV_NEXT]));
@@ -1640,30 +1646,32 @@ int main(int argc, char **argv) {
         Color repCol = g_repeat ? g_accent : clerp(MUT, TXT, g_hv[HV_REP]);
         ic_repeat(repR.x + 16, repR.y + 16, 9, repCol);
         if (g_repeat == 1) {  // repeat-one badge
-            Vector2 ow = MeasureTextEx(fEye, "1", 9, 0);
-            DrawTextEx(fEye, "1", (Vector2){ repR.x + 16 - ow.x / 2, repR.y + 16 - 4.5f }, 9, 0, repCol);
+            Vector2 ow = gx_measure(fEye, "1", 9, 0);
+            gx_text(fEye, "1", (Vector2){ repR.x + 16 - ow.x / 2, repR.y + 16 - 4.5f }, 9, 0, repCol);
         }
 
         // ---- volume ----
         float vol = g_audio ? audio_get_volume(g_audio) : 0.7f;
         float sx = (float)PAD, sy = (float)volY + 3;
-        DrawRectangle((int)sx, (int)sy - 3, 5, 6, MUT);
-        DrawTriangle((Vector2){ sx + 5, sy - 7 }, (Vector2){ sx + 5, sy + 7 }, (Vector2){ sx + 12, sy }, MUT);
-        DrawRectangleRounded(volRect, 1, 6, TRK);
-        DrawRectangleRounded((Rectangle){ volRect.x, volRect.y, volRect.width * vol, volRect.height }, 1, 6, (Color){ 190, 178, 150, 255 });
-        DrawCircle((int)(volRect.x + volRect.width * vol), (int)(volRect.y + 3), vol_drag ? 6 : 5, TXT);
+        gx_rrect((Rectangle){ sx, sy - 3, 6, 6 }, 1, MUT);
+        gx_tri((Vector2){ sx + 12, sy - 7 }, (Vector2){ sx + 12, sy + 7 }, (Vector2){ sx + 3, sy }, 1, MUT);
+        rr(volRect, 1, TRK);
+        rr((Rectangle){ volRect.x, volRect.y, volRect.width * vol, volRect.height }, 1, (Color){ 184, 192, 206, 255 });
+        gx_circle(volRect.x + volRect.width * vol, volRect.y + 3, vol_drag ? 6 : 5, TXT);
 
         rlPopMatrix();   // player translate
-        rlPopMatrix();   // supersample scale
-        EndTextureMode();
-
-        BeginDrawing();
-        ClearBackground(BLANK);
-        // blit only the currently-visible slice (player + however much drawer is out)
-        DrawTexturePro(target.texture,
-                       (Rectangle){ (float)(blitX * SS), 0, (float)(curW * SS), -(float)(WH * SS) },
-                       (Rectangle){ 0, 0, (float)curW, (float)WH }, (Vector2){ 0, 0 }, 0, WHITE);
-        EndDrawing();
+        rlPopMatrix();   // ui scale
+        if (shot) {
+            EndTextureMode();
+            if (frame + 1 == shot_frame) {
+                Image si = LoadImageFromTexture(shot_rt.texture);
+                ImageFlipVertical(&si);
+                ImageFormat(&si, PIXELFORMAT_UNCOMPRESSED_R8G8B8);   // the target's alpha is blend residue, not coverage
+                ExportImage(si, getenv("TIMP_SHOT_OUT") ? getenv("TIMP_SHOT_OUT") : "rl_shot.png");
+                UnloadImage(si);
+            }
+            BeginDrawing(); ClearBackground(BLACK); EndDrawing();   // keeps the frame clock and event pump going
+        } else EndDrawing();
 
         // Publish where we are to the OS now-playing session (cheap: the backend
         // only forwards what actually changed).
@@ -1673,7 +1681,6 @@ int main(int argc, char **argv) {
                                  ld ? audio_length_seconds(g_audio) : 0); }
 
         frame++;
-        if (shot_frame > 0 && frame == shot_frame) TakeScreenshot("rl_shot.png");
         if (shot_frame > 0 && frame == shot_frame + 3) break;
     }
 
@@ -1691,11 +1698,12 @@ int main(int argc, char **argv) {
     save.hisashi_menubar = g_hisashi_menubar;
     snprintf(save.output_device, sizeof(save.output_device), "%s", g_dev_name);
     save.win_x = g_base_x; save.win_y = g_base_y; save.has_win_pos = true;   // closed-window anchor
-    rlconfig_save(&save);
+    if (!shot) rlconfig_save(&save);
     menubar_shutdown();   // "bye" to Hisashi
     mediakeys_shutdown();
 
-    UnloadRenderTexture(target);
+    if (shot_rt.id) UnloadRenderTexture(shot_rt);
+    gx_shutdown();
     if (g_has_cover) UnloadTexture(g_cover);
     if (g_audio) audio_destroy(g_audio);
     CloseWindow();

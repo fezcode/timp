@@ -12,7 +12,7 @@
 set -e
 cd "$(dirname "$0")"
 
-VERSION=0.13.1
+VERSION=0.14.0
 sh build-macos.sh
 
 APP=dist/macos-arm64/Timp.app
